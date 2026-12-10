@@ -369,7 +369,10 @@ input[type="number"] { font-variant-numeric: tabular-nums; }
 .spoke-meta .meta-name { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .spoke-meta .meta-msg { flex: 1 1 auto; min-width: 0; }
 .spoke-meta .meta-msg:empty, .spoke-meta .meta-name:empty, .spoke-meta .meta-cidr:empty { display: none; }
-.spoke-meta .pin-cidr { flex: none; width: 150px; padding: 3px 7px; font-size: 12px; font-weight: 600; }
+.spoke-meta .pin-cidr { flex: none; width: 140px; padding: 3px 7px; font-size: 12px; font-weight: 600; }
+.spoke-meta .type-sel { flex: none; width: auto; min-width: 78px; min-height: 24px; padding: 2px 4px; font-size: 12px; }
+.spoke-meta.sandbox .meta-msg { color: var(--fg-subtle); }
+.spoke-row.sandbox .lock-btn:disabled { opacity: .35; cursor: not-allowed; }
 .spoke-meta.draft .meta-msg { font-style: italic; color: var(--fg-subtle); }
 .spoke-meta.err .meta-msg { flex-basis: 100%; color: var(--err); }
 .spoke-meta.moved .meta-msg { color: var(--warn); font-weight: 600; }
@@ -848,6 +851,7 @@ details.block > summary .pill { flex: none; }
   .spoke-row { grid-template-columns: minmax(0,1fr) minmax(0,1.15fr) 40px 40px; }
   .spoke-row .lock-btn { min-height: 40px; }
   .spoke-meta .pin-cidr { width: 180px; font-size: 16px; }
+  .spoke-meta .type-sel { min-height: 36px; font-size: 16px; padding: 4px 6px; }
   .spoke-row input[data-f="name"] { grid-column: 1 / -1; }
 
   /* Roomier delete tap targets inside dynamic rows */

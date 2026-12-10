@@ -343,6 +343,13 @@
     return m;
   };
   const isNamed = (s) => String(s.name || "").trim() !== "";
+  /* CAF archetype of a spoke: how it is connected and published */
+  const TYPES = [
+    ["corp", "Corp", "Corp: peered to the hub, routed, no public exposure"],
+    ["online", "Online", "Online: like Corp, plus its own Application Gateway (WAF) subnet for public inbound"],
+    ["sandbox", "Sandbox", "Sandbox: isolated, never peered or routed, not part of the address plan"],
+  ];
+  const typeOf = (s) => (TYPES.some(t => t[0] === s.type) ? s.type : "corp");
   /** lock = remember the range the spoke has right now; unlock = let the allocator place it again */
   function setLock(s, on) {
     if (!on) { delete s.locked; delete s.cidr; return true; }
@@ -366,9 +373,11 @@
     all.forEach((s) => {
       if (q && !`${s.name} ${s.env} ${s.size} ${s.locked ? "locked " + (s.cidr || "") : ""}`.toLowerCase().includes(q)) return;
       shown++;
-      const locked = !!s.locked;
+      const type = typeOf(s);
+      const sandbox = type === "sandbox";
+      const locked = !!s.locked && !sandbox;
       const row = document.createElement("div");
-      row.className = "spoke-row" + (locked ? " locked" : "");
+      row.className = "spoke-row" + (locked ? " locked" : "") + (sandbox ? " sandbox" : "");
       row.dataset.id = String(s.id);
       row.innerHTML =
         `<input type="text" autocomplete="off" spellcheck="false" placeholder="workload name…" aria-label="Spoke name" value="${esc(s.name)}" data-f="name">` +
@@ -376,9 +385,12 @@
         `<select aria-label="Spoke size" data-f="size"${locked ? ' disabled title="Unlock to change the size, or type a range with another prefix"' : ""}>` +
           (CFG.spokeSizes || []).map(z => `<option value="${esc(z.value)}"${s.size === z.value ? " selected" : ""}>${esc(z.name)}</option>`).join("") +
         `</select>` +
-        `<button class="btn icon-btn lock-btn" type="button" aria-pressed="${locked ? "true" : "false"}" aria-label="${locked ? "Unlock" : "Lock"} the address range of ${esc(s.name || "this spoke")}" title="${locked ? "Locked: this range never changes. Click to unlock." : "Lock this range so it never changes"}">${locked ? LOCK_SHUT : LOCK_OPEN}</button>` +
+        `<button class="btn icon-btn lock-btn" type="button" aria-pressed="${locked ? "true" : "false"}"${sandbox ? " disabled" : ""} aria-label="${locked ? "Unlock" : "Lock"} the address range of ${esc(s.name || "this spoke")}" title="${sandbox ? "Sandbox VNets reuse one non-routable range: nothing to lock" : locked ? "Locked: this range never changes. Click to unlock." : "Lock this range so it never changes"}">${locked ? LOCK_SHUT : LOCK_OPEN}</button>` +
         `<button class="btn danger-ghost del-btn" type="button" aria-label="Remove spoke ${esc(s.name || "")}" title="Remove">${TRASH}</button>` +
         `<div class="spoke-meta">` +
+          `<select class="type-sel" aria-label="Type of ${esc(s.name || "this spoke")}" title="${esc(TYPES.find(t => t[0] === type)[2])}">` +
+            TYPES.map(t => `<option value="${t[0]}"${type === t[0] ? " selected" : ""}>${t[1]}</option>`).join("") +
+          `</select>` +
           (locked
             ? `<input type="text" class="pin-cidr mono" autocomplete="off" spellcheck="false" aria-label="Locked address range of ${esc(s.name || "this spoke")}" value="${esc(s.cidr || "")}">`
             : `<b class="meta-cidr mono"></b>`) +
@@ -387,8 +399,15 @@
       row.querySelectorAll("input[data-f]").forEach(inp => {
         inp.addEventListener("input", () => { s[inp.dataset.f] = inp.value; recompute(false); });
       });
-      const sizeSel = row.querySelector("select");
+      const sizeSel = row.querySelector('select[data-f="size"]');
       sizeSel.addEventListener("change", (ev) => { s.size = ev.target.value; recompute(); announceMoves(); });
+      row.querySelector(".type-sel").addEventListener("change", (ev) => {
+        s.type = ev.target.value;
+        if (s.type === "sandbox") setLock(s, false);          // an isolated VNet has no planned range to keep
+        renderSpokeRows(); recompute(); announceMoves();
+        const again = $(`#spoke-list .spoke-row[data-id="${s.id}"] .type-sel`);
+        if (again) again.focus();
+      });
       const pin = row.querySelector(".pin-cidr");
       if (pin) pin.addEventListener("input", () => {
         s.cidr = pin.value.trim();
@@ -427,7 +446,7 @@
   });
   $("#spoke-filter").addEventListener("input", (ev) => { spokeFilter = ev.target.value; renderSpokeRows(); syncRowFeedback(); });
   $("#btn-lock-all").addEventListener("click", () => {
-    const named = (state.spokes || []).filter(isNamed);
+    const named = (state.spokes || []).filter(s => isNamed(s) && typeOf(s) !== "sandbox");
     if (named.length && named.every(s => s.locked)) {
       withUndo("Unlocked all spokes", () => { named.forEach(s => setLock(s, false)); renderSpokeRows(); recompute(); });
       return;
@@ -458,19 +477,23 @@
       const toks = line.split(/[,;\t ]+/).map(x => x.trim()).filter(Boolean);
       if (!toks.length) return;
       if (i === 0 && /^(name|workload|spoke)$/i.test(toks[0])) return;        // header row
-      const sp = { name: toks[0], env: null, size: null, cidr: null };
+      const sp = { name: toks[0], env: null, size: null, cidr: null, type: null };
       toks.slice(1).forEach(tok => {
         const z = sizeOf(tok);
+        const ty = TYPES.find(t => t[0] === tok.toLowerCase());
         if (/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(tok)) { if (!sp.cidr) sp.cidr = tok; }
+        else if (ty && !sp.type) sp.type = ty[0];
         else if (z && !sp.size) sp.size = z;
         else if (!sp.env) sp.env = tok;
       });
+      if (sp.type === "sandbox") { sp.cidr = null; if (!sp.env) sp.env = "sandbox"; }
       if (sp.cidr) {                                   // the range decides the size when it can
         const p = C.parseCidr(sp.cidr);
         const z = p.ok && sizes.find(x => x.prefix === p.prefix);
         if (z) sp.size = z.value;
       }
       const row = { name: sp.name, env: sp.env || dfltEnv, size: sp.size || dfltSize };
+      if (sp.type && sp.type !== "corp") row.type = sp.type;
       if (sp.cidr) { row.locked = true; row.cidr = sp.cidr; }
       out.push(row);
     });
@@ -529,6 +552,7 @@
       msg.textContent = m ? m.text.replace(/\s*\(Section [\d.]+\)\.?\s*$/, "") : "";
     });
     const byId = allocById();
+    ((plan.sandbox && plan.sandbox.vnets) || []).forEach(v => { byId[v.id] = v; });
     $$("#spoke-list .spoke-row").forEach(row => {
       const meta = row.querySelector(".spoke-meta");
       const s = (state.spokes || []).find(x => String(x.id) === row.dataset.id);
@@ -539,6 +563,7 @@
       if (!isNamed(s)) { cls += " draft"; msg = "Draft: give it a name to allocate a range"; }
       else if (e) { cls += " err"; msg = e.text.replace(/\s*Fix the range or unlock the spoke\.\s*$/, "").replace(/\s*\(Section [\d.]+\)\.?\s*$/, "."); }
       else if (!al) { cls += " err"; msg = plan.ok ? "Not allocated: see the findings" : "Waiting for a valid design"; }
+      else if (al.type === "sandbox") { cls += " sandbox"; msg = "isolated: not peered, range reused"; }
       else if (movedFrom[s.id]) { cls += " moved"; msg = `moved from ${movedFrom[s.id]}`; }
       meta.className = cls;
       const cidrEl = meta.querySelector(".meta-cidr");
@@ -551,7 +576,7 @@
         if (e) pin.setAttribute("aria-invalid", "true"); else pin.removeAttribute("aria-invalid");
       }
     });
-    const named = (state.spokes || []).filter(isNamed);
+    const named = (state.spokes || []).filter(s => isNamed(s) && typeOf(s) !== "sandbox");
     const lockAll = $("#btn-lock-all");
     lockAll.hidden = named.length === 0;
     lockAll.textContent = named.length && named.every(s => s.locked) ? "Unlock all" : "Lock all";
@@ -904,7 +929,13 @@
   function renderSpokes() {
     const wrap = $("#spoke-plan");
     const allAllocs = plan.pools.flatMap(p => p.allocs.map(a => ({ ...a, pool: p.name })));
-    if (!allAllocs.length) { wrap.innerHTML = `<p class="hint">No spokes yet, add workloads in the Spoke VNets card.</p>`; return; }
+    const sandboxHtml = plan.sandbox
+      ? `<h3 style="margin-top:14px">Sandbox VNets, isolated</h3>` +
+        `<p class="hint">Never peered to the hub, never routed, never advertised: they are not part of the address plan and count against no limit. Every sandbox reuses the non-routable block <code>${esc(plan.sandbox.block)}</code>. Outbound access needs the sandbox's own NAT gateway.</p>` +
+        tbl(["VNet (CAF name)", "Workload", "Env", "Size", "CIDR (reused)", "Peering", "Route table"],
+          plan.sandbox.vnets.map(v => `<tr><td class="mono">${esc(v.name)}</td><td>${esc(v.label)}</td><td>${esc(v.env)}</td><td>${esc(v.size)}</td><td class="mono">${v.cidr}</td><td>${pill("none", "neutral")}</td><td class="muted">none</td></tr>`).join(""))
+      : "";
+    if (!allAllocs.length) { wrap.innerHTML = (plan.sandbox ? "" : `<p class="hint">No spokes yet, add workloads in the Spoke VNets card.</p>`) + sandboxHtml; return; }
     let html = "";
 
     plan.pools.filter(p => p.allocs.length).forEach(p => {
@@ -913,13 +944,14 @@
     });
 
     const MAXROWS = 300;
-    html += tbl(["VNet (CAF name)", "Workload", "Env", "Size", "CIDR", "Route table"],
+    html += tbl(["VNet (CAF name)", "Workload", "Env", "Type", "Size", "CIDR", "Route table"],
       allAllocs.slice(0, MAXROWS).map(a =>
-        `<tr><td class="mono">${esc(a.name)}</td><td>${esc(a.label)}</td><td>${esc(a.env)}</td><td>${esc(a.size)}</td><td class="mono">${a.cidr}${a.locked ? " " + pill("locked", "info") : ""}</td><td class="mono">${esc(a.rtName)}</td></tr>`).join(""));
+        `<tr><td class="mono">${esc(a.name)}</td><td>${esc(a.label)}</td><td>${esc(a.env)}</td><td>${a.type === "online" ? pill("Online", "info") : "Corp"}</td><td>${esc(a.size)}</td><td class="mono">${a.cidr}${a.locked ? " " + pill("locked", "info") : ""}</td><td class="mono">${esc(a.rtName)}</td></tr>`).join(""));
     if (allAllocs.length > MAXROWS) html += `<p class="hint">…and ${fmt(allAllocs.length - MAXROWS)} more, the CSV / Markdown exports contain the full list.</p>`;
 
     // template breakdowns, worked example per template kind with real CAF names
-    const kinds = [["std22", "Medium /22 spoke template"], ["std24", "Small /24 spoke template"], ["large20", "Large /20 spoke"]];
+    const kinds = [["std22", "Medium /22 spoke template"], ["std24", "Small /24 spoke template"], ["large20", "Large /20 spoke"],
+      ["std22-online", "Medium /22 Online spoke template"], ["std24-online", "Small /24 Online spoke template"], ["large20-online", "Large /20 Online spoke"]];
     kinds.forEach(([k, label]) => {
       const sample = allAllocs.find(a => a.template === k);
       if (!sample) return;
@@ -931,10 +963,10 @@
             const nsg = s.reserved || s.tier.startsWith("(") ? "-" : `nsg-${s.tier}-${sample.nameBase}`;
             return `<tr class="${s.reserved ? "row-reserved" : ""}"><td class="mono">${esc(snet)}</td><td class="mono">${C.cidr(sample.base + s.off, s.prefix)}</td><td class="mono">${s.reserved || s.prefix === 20 ? "-" : fmt(C.usable(s.prefix))}</td><td>${esc(s.purpose)}</td><td class="mono">${esc(nsg)}</td></tr>`;
           }).join("")) +
-        `<p class="hint" style="margin-top:8px">All subnets associate <code>${esc(sample.rtName)}</code> (the RT-Spoke-Workloads route set).${k === "std22" ? ` Effective usable across the five subnets ≈ 487. <a class="ref" href="${MS}azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing" target="_blank" rel="noopener noreferrer" title="CAF: plan for IP addressing, Azure reserves 5 IPs per subnet">ⓘ</a>` : ""}</p>` +
+        `<p class="hint" style="margin-top:8px">All subnets associate <code>${esc(sample.rtName)}</code> (the RT-Spoke-Workloads route set)${t.some(s => s.rt === "appgw") ? `, except the Application Gateway subnet, which takes <code>rt-appgw-${esc(sample.nameBase)}</code> (RT-Spoke-AppGateway: same routes, default route to Internet)` : ""}.${k === "std22" ? ` Effective usable across the five subnets ≈ 487. <a class="ref" href="${MS}azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing" target="_blank" rel="noopener noreferrer" title="CAF: plan for IP addressing, Azure reserves 5 IPs per subnet">ⓘ</a>` : ""}</p>` +
         `</div></details>`;
     });
-    wrap.innerHTML = html;
+    wrap.innerHTML = html + sandboxHtml;
   }
 
   /* open/closed state of every collapsible block survives re-renders */
@@ -1107,7 +1139,8 @@
     const chipH = (c) => 22 + c.subs.length * 12;
     const hubH = Math.max(80, 30 + chips.reduce((a, c) => a + chipH(c) + 8, 0) + 8);
     // spokes are centered against the hub's height
-    const spokesBlockH = Math.max(spokes.length, 1) * 52 + (allSpokes.length > COLLAPSED ? 30 : 0);
+    const nSandboxDg = plan.sandbox ? plan.sandbox.vnets.length : 0;
+    const spokesBlockH = Math.max(spokes.length, 1) * 52 + (allSpokes.length > COLLAPSED ? 30 : 0) + (nSandboxDg ? 20 : 0);
     const spStart = Math.max(36, hubY + hubH / 2 - spokesBlockH / 2);
     const H = Math.max(300, hubY + hubH + 40, spStart + spokesBlockH + 40);
 
@@ -1170,7 +1203,7 @@
       right += `<g><title>${esc(sp.name)} · ${esc(sp.cidr)} · ${esc(sp.size)} · env ${esc(sp.env)}</title>
         <rect x="${spX}" y="${y}" width="${spW}" height="40" rx="7" class="dg-box"></rect>
         <text x="${spX + 10}" y="${y + 17}" class="dg-label">${esc(fitPx(sp.name, spW - 20, CH_LABEL))}</text>
-        <text x="${spX + 10}" y="${y + 30}" class="dg-sub">${esc(sp.cidr)} · ${esc(fitPx(sp.size, 70, CH_SUB))}</text></g>`;
+        <text x="${spX + 10}" y="${y + 30}" class="dg-sub">${esc(sp.cidr)} · ${esc(sp.type === "online" ? "Online" : fitPx(sp.size, 70, CH_SUB))}</text></g>`;
       rightLines += `<path class="dg-line" d="M${hubX + hubW} ${hubY + hubH / 2} C ${hubX + hubW + 28} ${hubY + hubH / 2}, ${spX - 28} ${y + 20}, ${spX} ${y + 20}"></path>`;
     });
     if (allSpokes.length > COLLAPSED) {
@@ -1179,6 +1212,10 @@
       right += `<text id="dg-more" x="${spX + spW / 2}" y="${y}" text-anchor="middle" class="dg-link" role="button" tabindex="0">${esc(txt)}</text>`;
     }
     if (!allSpokes.length) right += `<text x="${spX + spW / 2}" y="${spStart + 24}" text-anchor="middle" class="dg-tiny">no spokes yet</text>`;
+    if (nSandboxDg) {
+      const ySb = spStart + Math.max(spokes.length, 1) * 52 + (allSpokes.length > COLLAPSED ? 34 : 6);
+      right += `<text x="${spX + spW / 2}" y="${ySb}" text-anchor="middle" class="dg-tiny"><title>Sandbox VNets are isolated: never peered to the hub, never routed</title>${esc(fitPx(`+ ${nSandboxDg} sandbox VNet${nSandboxDg === 1 ? "" : "s"}, isolated (not peered)`, spW + 40, CH_TINY))}</text>`;
+    }
 
     const svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Network topology diagram">
       ${leftLines}${rightLines}
@@ -1321,9 +1358,12 @@
     const hyb = [state.connectivity.expressRoute && "ER", state.connectivity.vpn && "VPN"].filter(Boolean).join(" + ") || "no gateway";
     const svcOn = Object.values(state.services).filter(Boolean).length;
     $("#sum-hub").textContent = `${archName} · ${hyb} · ${svcOn} services`;
-    const nSp = (state.spokes || []).filter(s => String(s.name || "").trim()).length;
-    const nLocked = (state.spokes || []).filter(s => s.locked && String(s.name || "").trim()).length;
-    $("#sum-workloads").textContent = `${nSp} spoke${nSp === 1 ? "" : "s"}${nLocked ? ` · ${nLocked} locked` : ""}`;
+    const namedSp = (state.spokes || []).filter(s => String(s.name || "").trim());
+    const nSandbox = namedSp.filter(s => s.type === "sandbox").length;
+    const nSp = namedSp.length - nSandbox;
+    const nOnline = namedSp.filter(s => s.type === "online").length;
+    const nLocked = namedSp.filter(s => s.locked && s.type !== "sandbox").length;
+    $("#sum-workloads").textContent = [`${nSp} spoke${nSp === 1 ? "" : "s"}`, nOnline ? `${nOnline} online` : "", nSandbox ? `${nSandbox} sandbox` : "", nLocked ? `${nLocked} locked` : ""].filter(Boolean).join(" · ");
     const worst = {};
     plan.msgs.forEach(m => {
       const t = fieldTarget(m.field);

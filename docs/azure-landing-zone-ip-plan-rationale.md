@@ -1,7 +1,7 @@
 # Azure Landing Zone IP Plan – Design Rationale, CAF Alignment & Governance
 
 ## Document Control
-- **Version:** 5.4
+- **Version:** 5.5
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -48,7 +48,7 @@ VNets cannot span subscriptions; peering crosses them. The mapping below follows
 | **Corp management group** (Application LZs) | Every Prod/Dev/Test **spoke VNet** in this plan: internal-facing, hub-routed, no direct Internet exposure. One application landing zone (subscription) per workload **per environment**, vended with a spoke from the Section 4 pools. |
 | **Online management group** (Application LZs) | Public-facing workloads. Pattern: an Online spoke peers to the hub like any Corp spoke for east-west/egress, but its **inbound** L7 path is its own **Application Gateway (with WAF) deployed inside the spoke**: per CAF, L7 inbound NVAs are *not* shared hub services (Section 5 inbound note). Azure Front Door fronts multi-region/global entry. |
 | **Security subscription** (Platform LZ) | Microsoft Sentinel, Defender for Cloud and security tooling. **No address space is planned for it**: it consumes the platform through private endpoints and diagnostic settings. If it ever needs a VNet, vend it like the Identity VNet from platform-growth space (Section 2). |
-| **Sandbox management group** | **Never part of this plan.** CAF requires sandbox subscriptions to stay isolated: no peering to the hub or to any landing zone, no ExpressRoute/VPN ([sandbox environments](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/considerations/sandbox-environments)). Do not allocate sandbox VNets from the Section 4 pools and do not add them as spokes in AzIP-Ranger, a spoke in this plan is always peered and routed. Give sandboxes non-routable space and enforce isolation with the *deny cross-subscription peering* policy. The tool's `sandbox` environment label is only for governed, routable non-production spokes. |
+| **Sandbox management group** | **Never part of this plan.** CAF requires sandbox subscriptions to stay isolated: no peering to the hub or to any landing zone, no ExpressRoute/VPN ([sandbox environments](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/considerations/sandbox-environments)). Sandbox VNets take nothing from the Section 4 pools: in AzIP-Ranger give the spoke the type **Sandbox** (Section 22.1.2) and it is planned isolated, with a reused non-routable range, no peering, no routes and no place in any limit. Enforce the isolation with the *deny cross-subscription peering* policy. A spoke that only carries the `sandbox` environment label but is typed Corp or Online is flagged, because the plan would connect it. |
 | **Decommissioned management group** | A cancelled landing zone releases its IPAM reservation, its hub peering and its exact-prefix routes in the same change (Section 4.4, Section 17 Phase 5 vending step) **before** the subscription moves here. |
 | **Local management group** (Azure Local) | Out of scope: Azure Local clusters use on-premises address space. Treat their ranges as on-prem prefixes (Section 2.2 overlap gate). |
 | **Policy inheritance** | Spokes inherit ALZ policy assignments from their MG (Corp/Online); Section 12.7 lists the network guardrails this document expects as policy-as-code. |

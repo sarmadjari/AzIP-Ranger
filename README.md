@@ -18,6 +18,7 @@
 * **Flexible Architectures**: Choose from dual-tier NVA (North-South & East-West), single-tier NVA, Azure Firewall-only, or direct routing. You can also chain Azure Firewall right into your NVA setup.
 * **Auto-Assigned IPs**: The engine handles all the tricky VIP layouts (`.100`, `.101`, etc.) and static NIC assignments (`.4` to `.99`) for HA clusters and VMSS.
 * **Spoke Sizing**: Use standard `S` (`/24`), `M` (`/22`), or `L` (`/20`) sizes, or switch to "Auto Right-Size" mode to pack spokes as tightly as possible. **Lock** a spoke to freeze its address range: everything unlocked re-packs around it, so a deployed VNet never renumbers. Existing VNets can be brought in locked to their real range.
+* **CAF Archetypes**: Each spoke is Corp (hub-routed, private), Online (adds an Application Gateway subnet with the route table and NSG that v2 requires) or Sandbox (isolated: never peered, never routed, outside the address plan).
 * **CAF-style Naming**: Spoke VNets, subnets, NSGs, route tables and chain load balancers use CAF abbreviations (`vnet-`, `snet-`, `nsg-`, `rt-`, `lbi-`, `vmss-`). Hub objects keep descriptive identifiers (`RT-GatewaySubnet`, `NSG-Bastion`, `ILB-NS-Outbound`) and Azure-mandated subnet names.
 * **Guided Inputs**: Three steps (Network, Hub, Workloads). Advanced options such as NVA chains stay out of the way until needed. One status chip lists every finding and jumps to the input it is about; each spoke shows its address range and name as you type. Destructive actions (remove, reset, load) offer Undo.
 * **Visual Topology**: See your design live with an interactive SVG diagram that shows traffic flow, routing paths, and spoke details.
@@ -49,7 +50,7 @@ AzIP-Ranger/
 ├── .github/workflows/tests.yml   # CI: runs the tests and the version-sync check
 └── docs/
     ├── why-azip-ranger.md                         # Plain-language value companion (start here)
-    ├── azure-landing-zone-ip-plan.md              # IP Plan, reference: addresses, routes, NSGs, limits (v5.4)
+    ├── azure-landing-zone-ip-plan.md              # IP Plan, reference: addresses, routes, NSGs, limits (v5.5)
     ├── azure-landing-zone-ip-plan-rationale.md    # IP Plan, rationale: CAF/ALZ alignment, deviations, guardrails, flows
     ├── azure-landing-zone-ip-plan-runbook.md      # IP Plan, runbook: implementation checklist & troubleshooting
     ├── azure-landing-zone-network-design-guide.md # Design principles & golden rules (v1.3)

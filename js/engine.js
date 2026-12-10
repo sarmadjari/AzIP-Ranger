@@ -24,8 +24,11 @@
    Tier deployment: { kind:"vm", count:1..8 } or { kind:"vmss",
    min, max }, VMSS is always behind the ILB (dynamic NIC IPs).
 
-   Spokes: free-form list [{ name, env, size, locked?, cidr? }], size
-   S=/24, M=/22, L=/20. A LOCKED spoke keeps the range in `cidr` no
+   Spokes: free-form list [{ name, env, size, type?, locked?, cidr? }],
+   size S=/24, M=/22, L=/20. `type` is the CAF archetype: corp (default,
+   hub-routed, no public exposure) · online (adds an Application Gateway
+   subnet with its own route table and NSG) · sandbox (isolated: never
+   peered, never routed, takes no address from the plan). A LOCKED spoke keeps the range in `cidr` no
    matter what else changes; unlocked spokes are packed around the
    locked ones on every build. Reference mode allocates by SIZE into the doc's
    pools (M/L → 10.4.0.0/15 two-pointer, S → 10.6/16 then 10.7/16);
@@ -120,6 +123,7 @@
         label: String(s.name).trim(),
         env: String(s.env || "prod").trim() || "prod",
         size: SIZE[s.size] ? s.size : "M",
+        type: ["corp", "online", "sandbox"].includes(String(s.type || "").toLowerCase()) ? String(s.type).toLowerCase() : "corp",
         locked: !!s.locked,
         cidrIn: s.locked ? String(s.cidr || "").trim() : "",
       }));
@@ -685,11 +689,13 @@
     }
 
     /* ════════ 7 · SPOKES, free-form catalog with CAF naming ════════ */
-    const spokesIn = normSpokes(state.spokes);
+    const allSpokes = normSpokes(state.spokes);
+    const spokesIn = allSpokes.filter(s => s.type !== "sandbox");     // peered, routed spokes
+    const sandboxIn = allSpokes.filter(s => s.type === "sandbox");    // isolated, outside the plan
 
     // CAF naming with duplicate handling: vnet-<name>-<env>-<region>[-NNN]
     const seen = {};
-    spokesIn.forEach(s => {
+    allSpokes.forEach(s => {
       const base = `${slug(s.label, "app")}-${slug(s.env, "prod")}-${region}`;
       seen[base] = (seen[base] || 0) + 1;
       s.nameBase = seen[base] === 1 ? base : `${base}-${String(seen[base]).padStart(3, "0")}`;
@@ -711,7 +717,8 @@
         id: s.id, label: s.label, env: s.env, sizeKey: s.size,
         name: s.vnetName, nameBase: s.nameBase, rtName: s.rtName,
         cidr: C.cidr(base, prefix), base, prefix,
-        size: SIZE[s.size].label, template: SIZE[s.size].template,
+        size: SIZE[s.size].label, template: SIZE[s.size].template + (s.type === "online" ? "-online" : ""),
+        type: s.type,
         locked: !!s.pin,
       });
       pool.used += C.sizeOf(prefix);
@@ -969,6 +976,43 @@
     plan.growth = growth;
     const allAllocs = pools.flatMap(p => p.allocs);
     const totalSpokes = allAllocs.length;
+    const onlineAllocs = allAllocs.filter(a => a.type === "online");
+
+    /* ── sandbox VNets (CAF: isolated, never peered, never routed) ──
+       They take no address from the plan. Every sandbox reuses one
+       non-routable block kept clear of the supernet and of every on-prem
+       prefix, so a sandbox range can never be mistaken for a routed one. */
+    plan.sandbox = null;
+    if (sandboxIn.length) {
+      const cand = ["100.64.0.0/16", "100.127.0.0/16", "172.31.0.0/16", "192.168.0.0/16", "10.255.0.0/16"].map(c => C.parseCidr(c));
+      const clear = (b) => !C.overlaps(master.base, master.prefix, b.base, b.prefix) &&
+        !onprem.some(o => C.overlaps(o.base, o.prefix, b.base, b.prefix));
+      const free = cand.find(clear);
+      const blk = free || cand[0];
+      plan.sandbox = {
+        block: blk.normalized,
+        vnets: sandboxIn.map(s => {
+          const pfx = Math.max(SIZE[s.size].prefix, blk.prefix);
+          return { id: s.id, label: s.label, env: s.env, sizeKey: s.size, type: "sandbox",
+                   name: s.vnetName, nameBase: s.nameBase, cidr: C.cidr(blk.base, pfx), base: blk.base, prefix: pfx,
+                   size: SIZE[s.size].label, template: SIZE[s.size].template };
+        }),
+      };
+      info(`${sandboxIn.length} sandbox VNet${sandboxIn.length === 1 ? "" : "s"} kept isolated`,
+        `${sandboxIn.map(s => s.vnetName).join(", ")}: not peered to the hub, no route table, no gateway, and not counted against the peering, route or ExpressRoute limits (CAF sandbox landing zones). ` +
+        `Each one reuses the non-routable range ${blk.normalized}${free ? ", which is outside the supernet and every on-prem prefix" : ""}: it must never be peered or advertised. Outbound access needs the sandbox's own NAT gateway (Section 22.1.2).`,
+        "spokes");
+      if (!free) warn("No free non-routable block for sandbox VNets",
+        `Every candidate block (${cand.map(c => c.normalized).join(", ")}) overlaps the supernet or an on-prem prefix, so ${blk.normalized} is shown only as a placeholder. Give the sandbox VNets a range that no routed network uses (Section 22.1.2).`,
+        "spokes");
+    }
+    const envSandbox = spokesIn.filter(s => slug(s.env, "") === "sandbox");
+    if (envSandbox.length) {
+      warn("Sandbox environment planned as a connected spoke",
+        `${envSandbox.map(s => s.vnetName).join(", ")}: the environment says sandbox, but the spoke type is ${envSandbox.length === 1 ? (envSandbox[0].type === "online" ? "Online" : "Corp") : "Corp or Online"}, so it is peered to the hub and routed to on-premises. ` +
+        "CAF keeps sandbox subscriptions isolated from landing zones. Set the spoke type to Sandbox, or rename the environment if this is a governed non-production workload (Section 22.1.2).",
+        "spokes");
+    }
 
     const masterEnd = master.base + master.size;
     if (spokeAreaEnd > masterEnd) {
@@ -1014,6 +1058,27 @@
       ],
       large20: [
         { tier: "(workload-defined)", off: 0, prefix: 20, purpose: "AKS (Azure CNI), AVS, big data, size subnets from the service's documented IP consumption (Section 4.1.1)" },
+      ],
+      /* Online archetype: the workload's own Application Gateway (WAF) lives in the spoke,
+         in a dedicated subnet with its own route table (`rt: "appgw"`) and NSG            */
+      "std22-online": [
+        { tier: "web", off: 0, prefix: 25, purpose: "Web tier" },
+        { tier: "app", off: 128, prefix: 25, purpose: "Application tier" },
+        { tier: "data", off: 256, prefix: 25, purpose: "Database tier" },
+        { tier: "pe", off: 384, prefix: 26, purpose: "Private Endpoints" },
+        { tier: "reserved", off: 448, prefix: 26, purpose: "Future use", reserved: true },
+        { tier: "appgw", off: 512, prefix: 24, purpose: "Application Gateway v2 (WAF), dedicated subnet at the recommended /24", rt: "appgw" },
+        { tier: "(upper /24)", off: 768, prefix: 24, purpose: "Expansion: extra tiers / AKS pools / PE growth", reserved: true },
+      ],
+      "std24-online": [
+        { tier: "workload", off: 0, prefix: 26, purpose: "Combined web/app tier" },
+        { tier: "data", off: 64, prefix: 26, purpose: "Database tier" },
+        { tier: "pe", off: 128, prefix: 27, purpose: "Private Endpoints" },
+        { tier: "reserved", off: 160, prefix: 27, purpose: "Future use", reserved: true },
+        { tier: "appgw", off: 192, prefix: 26, purpose: "Application Gateway v2 (WAF), dedicated subnet. A /26 is below the recommended /24 (about 58 instances at most): use a Medium spoke for full autoscale headroom", rt: "appgw" },
+      ],
+      "large20-online": [
+        { tier: "(workload-defined)", off: 0, prefix: 20, purpose: "Workload-defined, including a dedicated /24 for Application Gateway v2 (WAF) with RT-Spoke-AppGateway and NSG-Spoke-AppGateway (Section 4.2)" },
       ],
     };
 
@@ -1342,11 +1407,28 @@
           note: "System routes handle everything. Add NAT Gateways for internet egress (default outbound access is retired)." });
       }
     }
+    /* Online spokes: the Application Gateway subnet cannot share the workload route table,
+       because v2 needs a direct Internet path for its management plane: 0.0.0.0/0 through a
+       virtual appliance is unsupported and a BGP-learned default route breaks it. Only the
+       default route differs. The private-prefix routes stay, or hub replies (DNS, Key Vault)
+       would come back through an inspector that never saw the request (Section 6.7).       */
+    if (onlineAllocs.length) {
+      const wl = rts.find(r => r.name === "RT-Spoke-Workloads");
+      const lateral = wl ? wl.routes.filter(r => r.prefix !== "0.0.0.0/0").map(r => Object.assign({}, r)) : [];
+      rts.push({ name: "RT-Spoke-AppGateway", appliesTo: `Application Gateway subnet of every Online spoke, instantiated as rt-appgw-<spoke>-<env>-${region}`, bgp: "Disabled",
+        routes: [route("To-Internet", "0.0.0.0/0", "Internet", "-"), ...lateral],
+        note: "Application Gateway v2 must reach the Internet directly for its management plane: 0.0.0.0/0 through a virtual appliance or forced tunnelling is not supported, and a default route learned over BGP breaks it. This table pins 0.0.0.0/0 to Internet and keeps gateway route propagation off. " +
+          (lateral.length
+            ? "Every other route is the one RT-Spoke-Workloads carries: traffic to the hub (DNS, Key Vault), to other spokes and to on-premises still crosses the inspector, so both legs use the same hop. Without them the hub's replies would return through an inspector that never saw the request and be dropped. Only private prefixes are steered, never management-plane traffic. "
+            : "There is no central inspection, so the hub is reached over the peering route. ") +
+          "Backends in the same spoke are reached directly (VNet system route). Microsoft warns that UDRs on this subnet can turn backend health to Unknown: check it after associating the table (Section 7.9)." });
+    }
     plan.routeTables = rts;
 
     plan.bgpRows = rts.filter(r => r.name && !r.name.startsWith("(")).map(r => ({
       name: r.name, bgp: r.bgp,
       reason: r.name === "RT-GatewaySubnet" ? "Required, disabling breaks the gateway (Section 8)"
+        : r.name === "RT-Spoke-AppGateway" ? "Keeps a BGP-learned default route away from Application Gateway, whose management plane needs direct Internet (Section 7.9)"
         : r.bgp === "Enabled" ? "Learns on-prem prefixes for the NVA return path; explicit UDRs win via LPM"
         : r.routes.length ? "Force all traffic through inspection via explicit UDRs"
         : "Kept (empty) so BGP propagation stays disabled on the subnet",
@@ -1467,12 +1549,11 @@
       }
       if (bastionRule) r.push(bastionRule);
       r.push(ALLOW_LB, DENY_IN);
-      r.push(rule(200, "AllowOutboundToSpokes", "Outbound", "Any", spokesSrc, "Any", "Any", "Allow"));
-      r.push(rule(210, "AllowOutboundToInternet", "Outbound", "Any", "Internet", "443", "TCP", "Allow"));
       nsgs.push({
         name: "NSG-SharedServices", appliesTo: [svc.dc && "DomainControllers", svc.mon && "Monitoring", svc.kv && "KeyVault"].filter(Boolean).map(s => "Subnet-" + s).join(", "),
         note: (svc.dc ? "Full AD port set incl. UDP Kerberos/DNS, RPC mapper + dynamic range, Global Catalog and W32Time, and on-prem sources, or DC replication/logons break (Section 9.6). Restrict the dynamic RPC range only if DCs pin a static port. " : "") +
-              (svc.kv && S.kv ? "AllowKeyVaultPE: spoke clients arrive post-SNAT from the East-West inspector, hub/management clients intra-VNet; without it the custom DenyAllInbound left Key Vault private endpoints unreachable on 443. Requires privateEndpointNetworkPolicies = Enabled on the subnet." : ""),
+              (svc.kv && S.kv ? "AllowKeyVaultPE: spoke clients arrive post-SNAT from the East-West inspector, hub/management clients intra-VNet; without it the custom DenyAllInbound left Key Vault private endpoints unreachable on 443. Requires privateEndpointNetworkPolicies = Enabled on the subnet. " : "") +
+              "No outbound rules: egress is governed at the inspector (the 0.0.0.0/0 route). Outbound allows without an outbound deny change nothing, so none are emitted; add them only together with an explicit DenyAllOutbound and the full dependency list (Section 9.6).",
         rules: r,
       });
     }
@@ -1504,9 +1585,27 @@
       nsgs.push({ name: "NSG-NVA-Mgmt", appliesTo: "Subnet-NVA-Management", rules: r, note: "Vendor consoles only from jump servers / on-prem admin ranges. VMSS tiers attach this NSG via the scale-set NIC profile." });
     }
 
+    /* what a spoke NIC sees as the source of inspected traffic.
+       NVA tiers SNAT toward spokes, so it is the inspectors' own ranges.
+       Azure Firewall keeps the client's address on network rules (no SNAT toward
+       private ranges by default) and presents its own subnet on application rules,
+       DNAT and always-SNAT, so both must be admitted: the supernet (which contains
+       AzureFirewallSubnet) plus on-prem. Without central inspection nothing is
+       translated and the VNet tag is the scope.                                   */
+    const inspectorRanges = [...new Set([ewSnatRange, ...directReturnSubnets, azfwDeployed && S.azfw ? S.azfw.cidr : null].filter(Boolean))].join(", ");
+    const webSrcKind = arch === "none" || !inspectorRanges ? "vnet" : ewEngine === "azfw" ? "estate" : "inspector";
+    const inspectedSrc = webSrcKind === "vnet" ? "VirtualNetwork"
+      : webSrcKind === "estate" ? [master.normalized, onpremSrc].filter(Boolean).join(", ")
+      : inspectorRanges;
     const spokeWeb = [
-      rule(100, "AllowHTTPS", "Inbound", "Any", "ASG-WebServers", "443", "TCP", "Allow"),
-      rule(110, "AllowHTTP", "Inbound", "Any", "ASG-WebServers", "80", "TCP", "Allow"),
+      rule(100, "AllowHTTPS", "Inbound", inspectedSrc, "ASG-WebServers", "443", "TCP", "Allow"),
+      rule(110, "AllowHTTP", "Inbound", inspectedSrc, "ASG-WebServers", "80", "TCP", "Allow"),
+      ...(webSrcKind === "inspector" ? [rule(115, "AllowFromOwnSpoke", "Inbound", "<own spoke VNet CIDR>", "ASG-WebServers", "80,443", "TCP", "Allow")] : []),
+      rule(120, "AllowFromAppTier", "Inbound", "ASG-AppServers", "ASG-WebServers", "8080", "TCP", "Allow"),
+    ];
+    /* Online: the only way in is the spoke's own Application Gateway */
+    const spokeWebOnline = [
+      rule(100, "AllowFromAppGateway", "Inbound", "<own Application Gateway subnet>", "ASG-WebServers", "80,443", "TCP", "Allow"),
       rule(120, "AllowFromAppTier", "Inbound", "ASG-AppServers", "ASG-WebServers", "8080", "TCP", "Allow"),
     ];
     const spokeApp = [
@@ -1520,10 +1619,27 @@
       rule(100, "AllowSQL", "Inbound", "ASG-AppServers", "ASG-DataServers", "1433", "TCP", "Allow"),
       ...(svc.mgmt && S.backup ? [rule(110, "AllowBackup", "Inbound", S.backup.cidr, "ASG-DataServers", "443", "TCP", "Allow")] : []),
     ];
-    [spokeWeb, spokeApp, spokeData].forEach(r => { if (bastionRule) r.push(bastionRule); r.push(ALLOW_LB, DENY_IN); });
+    [spokeWeb, spokeWebOnline, spokeApp, spokeData].forEach(r => { if (bastionRule) r.push(bastionRule); r.push(ALLOW_LB, DENY_IN); });
     if (totalSpokes > 0) {
       const inst = (t) => `instantiated per spoke as nsg-${t}-<spoke>-<env>-${region}`;
-      nsgs.push({ name: "NSG-Spoke-Web", appliesTo: `web tiers, ${inst("web")}`, rules: spokeWeb, note: bastionRule ? "Rule 140 is mandatory: the custom DenyAllInbound at 4096 means the default AllowVnetInBound never fires, without it Bastion sessions are silently blocked (Section 9.7–9.9)." : "" });
+      nsgs.push({ name: "NSG-Spoke-Web", appliesTo: `web tiers of Corp spokes, ${inst("web")}`, rules: spokeWeb,
+        note: (webSrcKind === "vnet"
+            ? "No central inspection, so nothing is translated: the source is the VirtualNetwork tag (this VNet, peered VNets and on-premises). "
+            : webSrcKind === "estate"
+            ? "The source is not Any. Azure Firewall network rules keep the client's own address (no SNAT toward private ranges by default), while application rules, DNAT publishing and always-SNAT present AzureFirewallSubnet, so the supernet and the on-prem prefixes are admitted. Narrow the source to AzureFirewallSubnet once the Firewall Policy forces SNAT (Section 9.7). "
+            : "The source is not Any: traffic from other spokes and from on-premises reaches a spoke post-SNAT from the East-West inspector, and published Internet traffic from the North-South tier, so only the inspectors' own ranges and the spoke itself are admitted (Section 9.7). ") +
+          (bastionRule ? "Rule 140 is mandatory: the custom DenyAllInbound at 4096 means the default AllowVnetInBound never fires, without it Bastion sessions are silently blocked (Section 9.7–9.9)." : "") });
+      if (onlineAllocs.length) {
+        nsgs.push({ name: "NSG-Spoke-Web-Online", appliesTo: `web tiers of Online spokes (the combined workload tier in Small spokes), ${inst("web")}`, rules: spokeWebOnline,
+          note: "Online workloads are published only through the Application Gateway (WAF) in their own spoke, so the web tier admits the gateway subnet and nothing else. Substitute that spoke's Application Gateway subnet (Section 9.7)." });
+        nsgs.push({ name: "NSG-Spoke-AppGateway", appliesTo: `Application Gateway subnet of Online spokes, ${inst("appgw")}`, required: true,
+          rules: [
+            rule(100, "AllowClients", "Inbound", "Internet", "<own Application Gateway subnet>", "80,443", "TCP", "Allow"),
+            rule(110, "AllowGatewayManager", "Inbound", "GatewayManager", "Any", "65200-65535", "TCP", "Allow"),
+            ALLOW_LB, DENY_IN,
+          ],
+          note: "Application Gateway v2 requires these rules: listener ports from the clients, GatewayManager on 65200-65535 for backend-health reporting, and the AzureLoadBalancer probes. No outbound rule may deny Internet: the default outbound allow must stay. Narrow the client source when Azure Front Door is the only entry (service tag AzureFrontDoor.Backend). A private frontend for internal clients needs one more rule on the listener ports, source " + inspectedSrc + " (Section 9.10)." });
+      }
       nsgs.push({ name: "NSG-Spoke-App", appliesTo: `app tiers, ${inst("app")}`, rules: spokeApp, note: "" });
       nsgs.push({ name: "NSG-Spoke-Data", appliesTo: `data tiers, ${inst("data")}`, rules: spokeData, note: "" });
     }
@@ -1647,6 +1763,8 @@
       hybrid: [conn.expressRoute && "ExpressRoute", conn.vpn && "VPN"].filter(Boolean).join(" + ") || "None",
       totalSpokes,
       lockedSpokes: allAllocs.filter(a => a.locked).length,
+      onlineSpokes: onlineAllocs.length,
+      sandboxVnets: sandboxIn.length,
       onpremCount: onprem.length,
       region,
       nsHop: plan.nsHop, ewHop: plan.ewHop, mode,

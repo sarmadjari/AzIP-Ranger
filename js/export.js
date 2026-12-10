@@ -74,8 +74,13 @@
     lines.push(`## 5. Spoke VNets\n`);
     plan.pools.filter(p => p.allocs.length).forEach(p => {
       lines.push(`### ${p.name} pool, \`${p.cidr}\` (${Math.round(p.used / p.size * 100)}% used)\n`);
-      lines.push(mdTable(["VNet", "Workload", "Env", "Size", "CIDR", "Locked", "Route table"], p.allocs.map(a => [a.name, a.label, a.env, a.size, a.cidr, a.locked ? "yes" : "-", a.rtName])));
+      lines.push(mdTable(["VNet", "Workload", "Env", "Type", "Size", "CIDR", "Locked", "Route table"], p.allocs.map(a => [a.name, a.label, a.env, a.type === "online" ? "Online" : "Corp", a.size, a.cidr, a.locked ? "yes" : "-", a.rtName])));
     });
+    if (plan.sandbox) {
+      lines.push(`### Sandbox VNets, isolated (non-routable block \`${plan.sandbox.block}\`, reused by every sandbox)\n`);
+      lines.push(mdTable(["VNet", "Workload", "Env", "Size", "CIDR", "Peering", "Route table"], plan.sandbox.vnets.map(v => [v.name, v.label, v.env, v.size, v.cidr, "none", "none"])));
+      lines.push(`> Sandbox VNets are never peered to the hub, never routed and never advertised. They are not part of the address plan and do not count against any limit.\n`);
+    }
     const allAllocs = plan.pools.flatMap(p => p.allocs);
     Object.entries(plan.templates).forEach(([k, t]) => {
       const sample = allAllocs.find(a => a.template === k);
@@ -124,9 +129,10 @@
   }
 
   function csvVnets(plan) {
-    const rows = [[plan.hub.name, "Hub", "platform", plan.hub.prefixes.join(" + "), plan.summary.region, ""]];
-    plan.pools.forEach(p => p.allocs.forEach(a => rows.push([a.name, "Spoke", a.env, a.cidr, plan.summary.region, a.locked ? "yes" : "no"])));
-    return toCsv(["VNet", "Role", "Environment", "AddressSpace", "Region", "Locked"], rows);
+    const rows = [[plan.hub.name, "Hub", "platform", plan.hub.prefixes.join(" + "), plan.summary.region, "", ""]];
+    plan.pools.forEach(p => p.allocs.forEach(a => rows.push([a.name, "Spoke", a.env, a.cidr, plan.summary.region, a.locked ? "yes" : "no", a.type === "online" ? "Online" : "Corp"])));
+    if (plan.sandbox) plan.sandbox.vnets.forEach(v => rows.push([v.name, "Sandbox (isolated)", v.env, v.cidr, plan.summary.region, "no", "Sandbox"]));
+    return toCsv(["VNet", "Role", "Environment", "AddressSpace", "Region", "Locked", "Archetype"], rows);
   }
   function csvSubnets(plan) {
     const rows = [];
@@ -135,9 +141,16 @@
       rows.push(["Spoke", a.name, a.env, "(VNet)", a.cidr, "", a.size + " spoke VNet", a.rtName, "", "", "Active"]);
       (plan.templates[a.template] || []).forEach(t => {
         const named = t.reserved || t.tier.startsWith("(");
-        rows.push(["Spoke", a.name, a.env, named ? t.tier : `snet-${t.tier}-${a.nameBase}`, C.cidr(a.base + t.off, t.prefix), t.reserved ? "" : C.usable(t.prefix), t.purpose, t.reserved ? "-" : a.rtName, t.reserved ? "-" : (named ? "per workload" : `nsg-${t.tier}-${a.nameBase}`), "", t.reserved ? "Reserved" : "Active"]);
+        rows.push(["Spoke", a.name, a.env, named ? t.tier : `snet-${t.tier}-${a.nameBase}`, C.cidr(a.base + t.off, t.prefix), t.reserved ? "" : C.usable(t.prefix), t.purpose, t.reserved ? "-" : (t.rt === "appgw" ? `rt-appgw-${a.nameBase}` : a.rtName), t.reserved ? "-" : (named ? "per workload" : `nsg-${t.tier}-${a.nameBase}`), "", t.reserved ? "Reserved" : "Active"]);
       });
     }));
+    if (plan.sandbox) plan.sandbox.vnets.forEach(v => {
+      rows.push(["Sandbox", v.name, v.env, "(VNet)", v.cidr, "", v.size + " sandbox VNet, isolated", "none (not routed)", "", "", "Active"]);
+      (plan.templates[v.template] || []).forEach(t => {
+        const named = t.reserved || t.tier.startsWith("(");
+        rows.push(["Sandbox", v.name, v.env, named ? t.tier : `snet-${t.tier}-${v.nameBase}`, C.cidr(v.base + t.off, t.prefix), t.reserved ? "" : C.usable(t.prefix), t.purpose, t.reserved ? "-" : "none (not routed)", t.reserved ? "-" : (named ? "per workload" : `nsg-${t.tier}-${v.nameBase}`), "", t.reserved ? "Reserved" : "Active"]);
+      });
+    });
     return toCsv(["Scope", "VNet", "Section/Env", "Subnet", "CIDR", "UsableIPs", "Purpose", "RouteTable", "NSG", "Delegation", "Status"], rows);
   }
   function csvRoutes(plan) {
