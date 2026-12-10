@@ -1283,9 +1283,9 @@ section("Scenario 14, hops, inbound path and the Management VNet (IP Plan 6.2)")
   {
     const { p } = legacy(st => { st.security.ns = { groups: [{ kind: "vm", count: 2, standalone: true }, { kind: "vm", count: 2 }, { kind: "vm", count: 2, role: "proxy", name: "squid" }] }; });
     const ns = tierOf(p, "ns");
-    ok(ns.groups.map(g => g.role).join() === "proxy,chain,proxy" && ns.groups[0].standalone && ns.groups[0].display === "North-South proxy" && ns.groups[2].display === "squid",
+    ok(ns.groups.map(g => g.role).join() === "chain,proxy,proxy" && ns.groups[1].standalone && ns.groups[1].display === "North-South proxy" && ns.groups[2].display === "squid",
        "an older design's standalone group is a proxy group");
-    ok(ns.groups[1].vip === "10.0.3.100" && ns.groups[1].ilbName === "ILB-NS-Outbound" && ns.groups[0].vip === "10.0.3.101" && ns.groups[0].ilbName === "ILB-NS-Proxy" && ns.groups[2].vip === "10.0.3.102" && ns.groups[2].ilbName === "ILB-NS-Squid",
+    ok(ns.groups[0].vip === "10.0.3.100" && ns.groups[0].ilbName === "ILB-NS-Outbound" && ns.groups[1].vip === "10.0.3.101" && ns.groups[1].ilbName === "ILB-NS-Proxy" && ns.groups[2].vip === "10.0.3.102" && ns.groups[2].ilbName === "ILB-NS-Squid",
        "hop 1 owns .100 and the standard name wherever it stands in the list; proxies take .101 upward", ns.groups.map(g => g.ilbName + "@" + g.vip).join());
     ok(p.nsHop.ip === "10.0.3.100" && !p.hasErrors, "route tables still point at hop 1");
   }
@@ -1470,11 +1470,11 @@ section("Scenario 15, the inbound path as a chain, management subnet per tier (I
     ok(byId(p.routeTables, "RT-NS-Internal-2").routes.length === 1 + p.platformVnets.length + p.pools.flatMap(x => x.allocs).length && byId(p.routeTables, "RT-NS-Inbound-3").routes.length === 0,
        "B's table carries its outbound default and one exact route per VNet; the last inbound hop's table is empty");
     const f = p.msgs.find(m => /^Inbound from the Internet/.test(m.title));
-    ok(f && /→ A → B → C → D → workload/.test(f.text) && /B serves both directions: the outbound chain and the inbound path cross it in opposite order/.test(f.text) && f.field === "security",
+    ok(f && /→ A → B → C → D → workload/.test(f.text) && /B serves both directions: on the outbound chain and on the inbound path, each in its own order/.test(f.text) && f.field === "security",
        "the finding walks the whole inbound path");
     ok(byId(p.nsgs, "NSG-NS-Internal").rules.some(r => r.name === "AllowFromChainSegments") && ["Subnet-NS-Inbound-1", "Subnet-NS-Inbound-2", "Subnet-NS-Inbound-3"].every(n => p.hub.subnets.find(x => x.name === n).nsg === "NSG-NS-Internal"),
        "the inbound subnets use the tier's internal NSG, which admits hop-to-hop traffic");
-    ok(JSON.stringify(E6.groupNames("ns", "North-South", s.security.ns.groups).map(n => [n.chainIdx, n.inIdx])) === JSON.stringify(ns.groups.map(x => [x.chainIdx, x.inIdx])),
+    ok(JSON.stringify(E6.groupNames("ns", "North-South", E6.orderGroups(s.security.ns.groups.map(x => Object.assign({}, x)))).map(n => [n.chainIdx, n.inIdx])) === JSON.stringify(ns.groups.map(x => [x.chainIdx, x.inIdx])),
        "the UI numbers both paths with the engine's own rule");
     const md = X.buildMarkdown(p, s, "2026-12-10");
     ok(/\*\*North-South tier inbound\*\*: Internet → ELB-NS-Inbound → A → B → C → D → workload/.test(md) && /\| Internet inbound \| through ELB-NS-Inbound: A → B → C → D \|/.test(md),
@@ -1491,7 +1491,7 @@ section("Scenario 15, the inbound path as a chain, management subnet per tier (I
   {
     const bad = mk(st => { st.security.ns = { groups: [G("D", "inbound"), G("B", "both"), G("F", "chain")] }; }).p;
     const e = bad.msgs.find(m => m.level === "err" && /B cannot pass inbound traffic on/.test(m.title));
-    ok(bad.hasErrors && e && e.field === "security" && /Move D below B in the list, or make B outbound only/.test(e.text),
+    ok(bad.hasErrors && e && e.field === "security" && /Make B the last inbound hop, or take it off the inbound path/.test(e.text),
        "the first outbound hop cannot hand inbound traffic on: blocked, with the fix named", errs(bad).join("; "));
     const fixed = mk(st => { st.security.ns = { groups: [G("B", "both"), G("D", "inbound"), G("F", "chain")] }; }).p;
     const fns = tierOf(fixed, "ns"), fg = (n) => fns.groups.find(x => x.display === n);
@@ -1555,6 +1555,91 @@ section("Scenario 15, the inbound path as a chain, management subnet per tier (I
        "default East-West group: idle external NIC; single-arm: no external NIC to mark");
     ok(/\(Subnet-EW-External, idle\)/.test(X.buildMarkdown(p, s, "2026-12-10")) && !/Subnet-EW-Forward, idle|Subnet-NS-External, idle/.test(X.buildMarkdown(p, s, "2026-12-10")),
        "markdown report marks the idle NICs and only those");
+  }
+}
+
+/* ════════ scenario 16: IP Plan 6.4 ═══════════════════════════════ */
+section("Scenario 16, each path has its own order (IP Plan 6.4)");
+{
+  const mk = (mut) => { const s = E6.defaultState(); s.security.arch = "dual"; s.azure.naming = "legacy"; if (mut) mut(s); return { s, p: E6.buildPlan(s) }; };
+  const byId = (list, id) => (list || []).find(x => (x.id || x.name) === id);
+  const tierOf = (p, k) => p.nva.tiers.find(t => t.key === k);
+  const G = (name, role, inPos) => Object.assign({ kind: "vm", count: 2, name, role }, inPos ? { inPos } : {});
+  const errs = (p) => p.msgs.filter(m => m.level === "err").map(m => m.title);
+  const hubEff = (p, rtName) => [
+    ...p.hub.prefixes.map(h => ({ prefix: h, src: "SYS", via: "vnet" })),
+    ...p.platformVnets.map(v => ({ prefix: v.cidr, src: "SYS", via: "peering" })),
+    ...p.pools.flatMap(x => x.allocs).map(a => ({ prefix: a.cidr, src: "SYS", via: "peering" })),
+    { prefix: "0.0.0.0/0", src: "SYS", via: "internet" },
+    ...udrs(byId(p.routeTables, rtName)),
+  ];
+  const wl = "10.4.0.4";
+
+  /* ── inbound hops read in the order they are numbered, whatever the outbound order is ── */
+  {
+    const { p } = mk(st => { st.security.ns = { groups: [G("out", "chain"), G("N1", "inbound", 1), G("N2", "inbound", 2), G("N3", "inbound", 3), G("N4", "inbound", 4)] }; });
+    const ns = tierOf(p, "ns");
+    ok(!p.hasErrors && ns.groups.map(g => g.display + ":" + (g.chainIdx || "-") + "/" + (g.inIdx || "-")).join() === "out:1/-,N1:-/1,N2:-/2,N3:-/3,N4:-/4" && p.inbound.groups.join("→") === "N1→N2→N3→N4",
+       "inbound N1→N2→N3→N4: hop 1 is the first one listed, not the last", ns.groups.map(g => g.display + ":" + g.inIdx).join());
+    ok(ns.groups.slice(1).map(g => g.intName).join() === "Subnet-NS-Inbound-1,Subnet-NS-Inbound-2,Subnet-NS-Inbound-3,Subnet-NS-Inbound-4" && ns.groups[1].faces && ns.groups[1].vip === null && ns.groups[4].vip !== null,
+       "their subnets are numbered along the inbound path, and hop 1 sits behind the public load balancer");
+    ok(lpm(hubEff(p, "RT-NS-Inbound-1"), wl).via === ns.groups[2].vip && lpm(hubEff(p, "RT-NS-Inbound-3"), wl).via === ns.groups[4].vip && lpm(hubEff(p, "RT-NS-Inbound-4"), wl).via === "peering",
+       "inbound replay follows that order to the workload");
+    const noOut = mk(st => { st.security.ns = { groups: [G("N1", "inbound", 1), G("N2", "inbound", 2)] }; }).p;
+    ok(noOut.hasErrors && errs(noOut).includes("North-South tier has no outbound hop") && noOut.msgs.find(m => /has no outbound hop/.test(m.title)).field === "security",
+       "a tier with inbound hops only is refused: workloads would have no way out", errs(noOut).join("; "));
+  }
+
+  /* ── two shared layers: crossed inner-then-outer going out, outer-then-inner coming in ── */
+  {
+    const { p } = mk(st => { st.security.ns = { groups: [G("inner", "both", 2), G("outer", "both", 1)] }; });
+    const ns = tierOf(p, "ns"), inner = ns.groups[0], outer = ns.groups[1];
+    ok(!p.hasErrors && [inner.chainIdx, inner.inIdx, outer.chainIdx, outer.inIdx].join() === "1,2,2,1" && p.inbound.groups.join("→") === "outer→inner" && p.inbound.mode === "shared",
+       "layers: outbound inner→outer, inbound outer→inner", errs(p).join("; "));
+    ok(outer.egress && outer.faces && outer.extSubnet && !inner.extSubnet && !p.msgs.some(m => m.level === "warn" && /faces the Internet/.test(m.title)),
+       "the outer layer both egresses and receives inbound; the inner one has no Internet-facing NIC");
+    ok(lpm(hubEff(p, "RT-NS-Internal"), "8.8.8.8").via === outer.vip && lpm(hubEff(p, "RT-NS-Internal-2"), "8.8.8.8").via === "internet" &&
+       lpm(hubEff(p, "RT-NS-Internal-2"), wl).via === inner.vip && lpm(hubEff(p, "RT-NS-Internal"), wl).via === "peering",
+       "replay: out inner→outer→Internet, in outer→inner→workload, each on its own routes");
+  }
+
+  /* ── same relative order on both paths is routable too ── */
+  {
+    const { p } = mk(st => { st.security.ns = { groups: [G("X", "chain"), G("Y", "both", 1), G("Z", "both", 2)] }; });
+    const ns = tierOf(p, "ns"), y = ns.groups[1], z = ns.groups[2];
+    ok(!p.hasErrors && p.inbound.groups.join("→") === "Y→Z" && [y.chainIdx, z.chainIdx].join() === "2,3" &&
+       p.msgs.some(m => m.level === "warn" && /Y faces the Internet without being the last outbound hop/.test(m.title)),
+       "out X→Y→Z with in Y→Z: allowed, with the warning for the middle hop that faces the Internet", errs(p).join("; "));
+    const yRt = byId(p.routeTables, "RT-NS-Internal-2");
+    ok(lpm(hubEff(p, "RT-NS-Internal-2"), "8.8.8.8").via === z.vip && lpm(hubEff(p, "RT-NS-Internal-2"), wl).via === z.vip && lpm(hubEff(p, "RT-NS-Internal-3"), wl).via === "peering" &&
+       yRt.routes.filter(r => r.prefix === "0.0.0.0/0").length === 1,
+       "Y's table sends both its outbound default and workload-bound inbound to Z; Z delivers");
+  }
+
+  /* ── a 6.3 design has no positions: its inbound path still runs up the list ── */
+  {
+    const old = [G("D", "inbound"), G("C", "inbound"), G("E", "chain"), G("B", "both"), G("F", "chain"), G("A", "inbound")];
+    const { p, s } = mk(st => { st.security.ns = { groups: old }; });
+    const ns = tierOf(p, "ns");
+    ok(!p.hasErrors && p.inbound.groups.join("→") === "A→B→C→D" && ns.groups.filter(g => g.chainIdx).map(g => g.display).join("→") === "E→B→F",
+       "6.3 design: the same two paths as before");
+    ok(ns.groups.map(g => g.display).join() === "E,B,F,A,C,D", "groups are listed outbound hops first, then inbound-only groups in inbound order", ns.groups.map(g => g.display).join());
+    const again = E6.buildPlan(Object.assign(E6.defaultState(), JSON.parse(X.designJson(s, "x")).state));
+    ok(again.inbound.groups.join() === p.inbound.groups.join() && JSON.stringify(again.routeTables) === JSON.stringify(p.routeTables), "saving and reopening it changes nothing");
+  }
+
+  /* ── orderGroups: the one rule the engine and the UI share ── */
+  {
+    const gs = [{ role: "inbound", name: "c", inPos: 9 }, { role: "proxy", name: "p", inPos: 3 }, { role: "chain", name: "a" }, { role: "both", name: "b", inPos: 5 }, { role: "inbound", name: "d" }];
+    const out = E6.orderGroups(gs);
+    ok(out.map(g => g.name).join() === "a,b,c,d,p" && out.map(g => g.inPos || "-").join() === "-,1,2,3,-",
+       "outbound hops, then inbound-only groups by position, then proxies; positions renumbered from 1; a group off the inbound path has none", out.map(g => g.name + ":" + (g.inPos || "-")).join());
+    ok(JSON.stringify(E6.orderGroups(out).map(g => [g.name, g.inPos])) === JSON.stringify(out.map(g => [g.name, g.inPos])), "applying it again changes nothing");
+    const names = E6.groupNames("ns", "North-South", out);
+    ok(names.map(n => n.inIdx || "-").join() === "-,1,2,3,-" && names.map(n => n.chainIdx || "-").join() === "1,2,-,-,-", "groupNames numbers both paths from it");
+    const unnamed = E6.groupNames("ns", "North-South", E6.orderGroups([{ role: "chain" }, { role: "inbound", inPos: 2 }, { role: "inbound", inPos: 1 }]));
+    ok(unnamed.map(n => n.display).join() === "North-South,North-South inbound 1,North-South inbound 2" && unnamed.map(n => n.group).join() === "ns,ns-inbound,ns-inbound2",
+       "unnamed inbound groups are numbered along the inbound path", unnamed.map(n => n.display + "=" + n.group).join());
   }
 }
 

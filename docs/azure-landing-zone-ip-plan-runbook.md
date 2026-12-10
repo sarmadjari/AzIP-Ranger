@@ -1,7 +1,7 @@
 # Azure Landing Zone IP Plan – Implementation & Troubleshooting Runbook
 
 ## Document Control
-- **Version:** 6.3
+- **Version:** 6.4
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 

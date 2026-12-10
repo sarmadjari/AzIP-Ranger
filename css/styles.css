@@ -450,6 +450,11 @@ html[data-theme="dark"] { --c-ns: #4ca5e8; --c-ew: #b08fe8; --heart: #ff7a9d; }
 .group-row .icon-btn:disabled, .group-row .danger-ghost:disabled { opacity: .3; cursor: default; }
 .group-row select.g-count { width: 64px; }
 .group-row select.g-role { flex: none; width: auto; min-height: 26px; padding: 2px 6px; font-size: 12px; }
+.group-row .pos-field { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--fg-muted); }
+.group-row .pos-field select { flex: none; width: auto; min-width: 46px; min-height: 26px; padding: 2px 6px; font-size: 12px; }
+.tier-paths { margin: 0; line-height: 1.55; }
+.tier-paths:empty { display: none; }
+.tier-paths b { display: inline-block; min-width: 30px; color: var(--fg); }
 .group-row .g-side { flex: 1; min-width: 90px; margin: 0; }
 .group-row .tier-controls .g-del { margin-left: auto; }
 
@@ -872,7 +877,7 @@ details.block > summary .pill { flex: none; }
   /* Bigger touch targets; 16px inputs prevent iOS focus-zoom */
   input[type="text"], input[type="number"], select { font-size: 16px; padding: 9px 11px; }
   .onprem-row input, .spoke-row input, .group-row .g-name, .nva-names input { font-size: 16px; }
-  .group-row select.g-role { min-height: 36px; font-size: 16px; padding: 4px 6px; }
+  .group-row select.g-role, .group-row .pos-field select { min-height: 36px; font-size: 16px; padding: 4px 6px; }
   .btn { padding: 9px 13px; }
   .btn.icon-btn { padding: 9px; }
   .check { padding: 4px 0; }

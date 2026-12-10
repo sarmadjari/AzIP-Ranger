@@ -1,7 +1,7 @@
 # Azure Landing Zone – IP Addressing Scheme & Network Security Design
 
 ## Document Control
-- **Version:** 6.3
+- **Version:** 6.4
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -310,6 +310,19 @@ No planned subnet moved. What changed:
 | NVA management | One subnet | One subnet, or **one per tier**: `Subnet-NVA-Management-EW` on `10.0.6.0/24` |
 
 A 6.2 design keeps what it planned: a group in the chain stays outbound only, and a design that had ticked *publish inbound* gives both directions to its Internet-side hop.
+
+#### 3.4.7 Revision 6.4 against 6.3
+
+No address, route or rule of a 6.3 design changes. What changed:
+
+| Area | 6.3 | 6.4 |
+|---|---|---|
+| Order of the inbound path | The outbound list read backwards: the last inbound group in the list was inbound hop 1 | **Its own order.** Each group carries its position on the inbound path, counted from the Internet |
+| A group on both paths | Had to be crossed in opposite order by the two paths | Stands anywhere on each: opposite order (two layers), the same order, or any mix |
+| How groups are listed | In the order they were entered | Outbound hops in order, then inbound-only groups along the inbound path, then proxies |
+| Unnamed inbound-only groups | Numbered in list order | Numbered along the inbound path |
+
+A 6.3 design carries no inbound positions. It is read as before, so its two paths, its subnets and its route tables stay as they were.
 
 ## 4. Application Landing Zones (Spokes) (`10.4.0.0/14`)
 
@@ -1212,9 +1225,9 @@ Design rationale: only group 1 both **forwards** spoke-destined traffic (to E2) 
 
 ### 19.6 The inbound path
 
-Inbound is a chain of its own. The North-South list runs from the **workload side** (first) to the **Internet side** (last). Outbound hops are numbered down the list, inbound hops up it, so **inbound hop 1 is the inbound group nearest the Internet**. A group that serves both directions is crossed by the two paths in opposite order, as a layer between workloads and the Internet is.
+Inbound is a chain of its own, with an order of its own. Outbound hops are numbered from the workloads, inbound hops from the Internet, and each path is listed in the order traffic crosses it: **inbound hop 1 is where Internet traffic enters**. A group on both paths can stand anywhere on each. Two firewall layers are crossed inner-then-outer going out and outer-then-inner coming in; a group can as well keep the same place on both.
 
-Example: inbound A → B → C → D and outbound E → B → F, with B shared. The list is D, C, E, B, F, A.
+Example: inbound A → B → C → D and outbound E → B → F, with B shared.
 
 | Group | Direction | Outbound hop | Inbound hop | Subnet | Receives through |
 |---|---|---|---|---|---|
@@ -1236,7 +1249,7 @@ Example: inbound A → B → C → D and outbound E → B → F, with B shared. 
 
 Three arrangements cannot be routed, and AzIP-Ranger refuses them with the way out:
 
-1. **Outbound hop 1 cannot hand inbound traffic on.** It returns outbound replies straight to the workloads, so its subnet cannot also route workload prefixes to another hop. It may serve inbound only as the **last** inbound hop. Move the inbound groups below it in the list, or make it outbound only.
+1. **Outbound hop 1 cannot hand inbound traffic on.** It returns outbound replies straight to the workloads, so its subnet cannot also route workload prefixes to another hop. It may serve inbound only as the **last** inbound hop. Make it the last inbound hop, or take it off the inbound path.
 2. **In the single tier only the last hop may serve both directions**, and only as the last inbound hop: every earlier hop's route table already steers workload-bound traffic along the inspection chain. Inbound-only groups in front of it are fine.
 3. An inbound hop 1 that serves both directions **without being the last outbound hop** is allowed, with a warning: it faces the Internet for inbound, yet its own Internet-bound traffic must leave through its internal NIC toward the next outbound hop, or it would skip the hops after it.
 
