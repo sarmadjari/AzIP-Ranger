@@ -218,6 +218,11 @@ html:not([data-theme="dark"]) .icon-moon { display: block; }
 #card-services .card-body + .card-body { padding-top: 0; }
 .svc-grp { grid-column: 1 / -1; margin: 8px 0 0; font-size: 12px; font-weight: 600; color: var(--fg-muted); }
 .svc-grp:first-child { margin-top: 0; }
+.svc-grp small { font-weight: 400; color: var(--fg-subtle); margin-left: 4px; }
+.check.svc-vnet { grid-column: 1 / -1; margin-top: 8px; font-weight: 600; }
+.check.svc-vnet small { font-weight: 400; }
+.check.svc-sub { padding-left: 22px; }
+.check.svc-sub.dimmed { opacity: .5; }
 
 .field { display: flex; flex-direction: column; gap: 5px; }
 .field label, .label { font-size: 12px; font-weight: 600; color: var(--fg-muted); }

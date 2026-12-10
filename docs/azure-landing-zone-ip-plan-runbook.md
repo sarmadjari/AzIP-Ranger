@@ -1,7 +1,7 @@
 # Azure Landing Zone IP Plan – Implementation & Troubleshooting Runbook
 
 ## Document Control
-- **Version:** 6.0
+- **Version:** 6.1
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -34,20 +34,20 @@ The IP Plan is **one specification published as three files**. Section numbers a
 ### Phase 1: Foundation
 - [ ] Lock down SKU choices per Section 1.1 and document any deviation
 - [ ] Confirm on-premises supernet(s) and replace `<on-prem-supernet>` placeholders in Sections 7.1 and 7.6
-- [ ] Create Hub VNet with **exactly three address prefixes**: `10.0.0.0/19`, `10.0.32.0/19`, `10.0.64.0/19` (Section 3.0; **not** the full `/16`, CAF), and associate the DDoS plan from Phase 0
+- [ ] Create the Hub VNet with **one address prefix**, `10.0.0.0/19` (Section 3.0; **not** the full `/16`, CAF), and associate the DDoS plan from Phase 0
 - [ ] Create all hub subnets per Section 3 (including DNS subnets with delegation `Microsoft.Network/dnsResolvers`), each with `defaultOutboundAccess = false` (Section 12.6)
 - [ ] Verify VNet encryption is **disabled** on the Hub VNet (DNS Private Resolver requirement)
-- [ ] Deploy VPN/ExpressRoute Gateway at the SKU chosen in Section 1.1, note the gateway will advertise **3 hub prefixes** to on-prem (Section 15.4)
+- [ ] Deploy VPN/ExpressRoute Gateway at the SKU chosen in Section 1.1, note the gateway will advertise **one hub prefix**, plus one per platform VNet and per spoke, to on-prem (Section 15.4)
 - [ ] **Verify** ExpressRoute FastPath is **disabled** if DNS Private Resolver is the on-prem → PE resolution path (Section 3.2.1)
 - [ ] Create `RT-GatewaySubnet` with spoke/platform routes (Section 7.0) and associate to GatewaySubnet
 - [ ] **Verify** RT-GatewaySubnet has BGP propagation **enabled** and does NOT contain a `0.0.0.0/0` route
 - [ ] Deploy Azure Bastion with NSG-Bastion (Section 9.1), confirm the protocol split: `Any` for `AllowBastionHostCommunication`, `AllowSshRdpOutbound`, `AllowBastionCommunication`, `AllowHttpOutbound`; `Tcp` for the remaining 4 (per the MS summary table; see Section 9.1 validation notes on the doc's internal conflict)
 - [ ] Deploy Azure Private DNS Resolver with inbound and outbound endpoints
-- [ ] **6.0 layout** (Section 3.4), instead of the three-prefix hub above:
-  - [ ] Create the Hub VNet with **one** prefix, `10.0.0.0/19`; DNS subnets at `10.0.1.64/28` and `10.0.1.80/28`, **without a route table**
-  - [ ] Create `vnet-identity-<region>` (`10.1.0.0/24`) and `vnet-management-<region>` (`10.1.2.0/23`) with the subnets of Section 3.4.1
+- [ ] Platform VNets (Section 3.3), for each one selected:
+  - [ ] Hub DNS subnets at `10.0.1.64/28` and `10.0.1.80/28`, **without a route table** (Section 3.2.2)
+  - [ ] Create `vnet-identity-<region>` (`10.1.0.0/24`), `vnet-management-<region>` (`10.1.2.0/23`) and, if selected, `vnet-security-<region>` (`10.1.4.0/24`) with the subnets of Section 3.3
   - [ ] Peer each platform VNet to the hub with the spoke flags (Section 4.3); do **not** peer them to spokes or to each other
-  - [ ] Associate `rt-identity-<region>` and `rt-management-<region>` (Section 3.4.2); add each platform VNet's exact prefix to `RT-GatewaySubnet`
+  - [ ] Associate each VNet's route table (`rt-identity-<region>`, `rt-management-<region>`, `rt-security-<region>`, Section 7.6); add each platform VNet's exact prefix to `RT-GatewaySubnet` and the other hub-side tables
   - [ ] Set every VNet's DNS server, and every on-premises conditional forwarder, to `10.0.1.68`
 
 ### Phase 2: Security Infrastructure
@@ -55,7 +55,7 @@ The IP Plan is **one specification published as three files**. Section numbers a
 - [ ] Deploy East-West NVAs (active-active) with 2 NICs each
 - [ ] Configure NVA loopback interfaces with ILB VIPs (Section 6.4)
 - [ ] Configure East-West NVA SNAT for spoke traffic (Section 6.5)
-- [ ] **Configure NVA firewall rules for DNS Resolver egress** per Section 3.2.2 (UDP/TCP 53 from `10.0.32.16/28` via NS and/or EW NVAs)
+- [ ] **Verify** the DNS resolver subnets have **no** route table: name resolution is direct and needs no firewall rule (Section 3.2.2)
 - [ ] Create all ILBs with HA Ports and Floating IP enabled
 - [ ] Configure health probes (TCP 443 or custom port)
 - [ ] Create Application Security Groups (ASGs)
@@ -63,9 +63,9 @@ The IP Plan is **one specification published as three files**. Section numbers a
 ### Phase 3: Routing
 - [ ] Create all route tables per Section 7
 - [ ] **Verify** NVA egress routes use `Virtual Network` not ILB (RT-EW-External, RT-EW-Internal)
-- [ ] **Verify** the `To-NVA-Internal-Direct*` routes exist in RT-Spoke-Workloads (one per NVA internal subnet, incl. Section 19 chain segments)
+- [ ] **Verify** RT-Spoke-Workloads carries **no** route for a hub prefix (Section 7.1)
 - [ ] **Verify** `RT-GatewaySubnet` carries `To-NVA-Mgmt`, and that none of its routes covers the whole hub prefix or the GatewaySubnet range (Section 7.0)
-- [ ] **Verify** from a spoke NIC (Effective routes / Network Watcher Next hop) that every `*-Direct` prefix resolves to the peering path, not to an inspector VIP (Section 7.1)
+- [ ] **Verify** from a spoke NIC (Effective routes / Network Watcher Next hop) that an inspector instance address and the DNS endpoint `10.0.1.68` resolve to the peering path, not to an inspector VIP (Section 7.1)
 - [ ] **Verify** chain-segment route tables resolve hop-by-hop to the next element (incl. the Azure Firewall slot) per Section 19.5, `tests/run.js` automates this
 - [ ] **Verify** RT-EW-Internal has BGP propagation **enabled** (required for on-prem return path)
 - [ ] **Verify** RT-NS-External has BGP propagation **disabled**
@@ -88,8 +88,8 @@ The IP Plan is **one specification published as three files**. Section numbers a
   - [ ] Spoke side: `UseRemoteGateways = true`, `AllowForwardedTraffic = true`, `AllowVirtualNetworkAccess = true`
   - [ ] Hub side: `AllowGatewayTransit = true`, `AllowForwardedTraffic = true`, `AllowVirtualNetworkAccess = true`
   - [ ] Confirm spoke does **not** also host its own VPN/ER gateway (mutually exclusive with `UseRemoteGateways = true`)
-- [ ] Apply RT-Spoke-Workloads to all spoke subnets, verify it carries the hub's exact /19 prefixes, To-Bastion-Direct, and one To-NVA-Internal-Direct per NVA internal subnet (Section 7.1)
-- [ ] **Vending step**: add the new spoke's exact-prefix route to every hub-side steering table (RT-GatewaySubnet, RT-Platform-Workloads, RT-Management, RT-NVA-Mgmt, RT-NS-External, RT-AzureFirewallSubnet where present), and remove it on decommission; at scale manage these via AVNM UDR configurations (Section 15.4)
+- [ ] Apply RT-Spoke-Workloads to all spoke subnets, verify it carries Internet, one route per platform VNet, other spokes and on-premises, and nothing for the hub (Section 7.1)
+- [ ] **Vending step**: add the new spoke's exact-prefix route to every hub-side steering table (RT-GatewaySubnet, RT-NVA-Mgmt, RT-NS-External, RT-AzureFirewallSubnet where present), and remove it on decommission; at scale manage these via AVNM UDR configurations (Section 15.4)
 - [ ] Apply appropriate NSGs to spoke subnets
 - [ ] Configure Private Endpoints per Section 11
 - [ ] **Set** `privateEndpointNetworkPolicies = Enabled` on PE subnets (or `NetworkSecurityGroupEnabled` if only NSG enforcement is needed)
@@ -102,10 +102,10 @@ The IP Plan is **one specification published as three files**. Section numbers a
 ### Phase 6: DNS & Private Endpoint Resolution
 - [ ] Create every Private DNS zone listed in Section 11.5.1 for the services in scope
 - [ ] **Link every `privatelink.*` zone to the Hub VNet**: without this, PEs silently resolve to public IPs
-- [ ] Configure spoke VNets to use `10.0.32.4` as their DNS server (custom DNS at VNet level)
+- [ ] Configure spoke VNets to use `10.0.1.68` as their DNS server (custom DNS at VNet level)
 - [ ] Configure DNS forwarding ruleset on the outbound endpoint for on-prem domains, and **link the ruleset to the Hub VNet** (spoke links are ignored because spokes use custom DNS, see Section 18.9)
 - [ ] If a wildcard `.` forwarding rule exists in the ruleset, confirm the resolver and the ExpressRoute gateway are not constrained by the wildcard caveat in Section 3.2.1
-- [ ] Configure on-prem DNS conditional forwarders → `10.0.32.4` for every `privatelink.*` zone in use (Section 11.5.3)
+- [ ] Configure on-prem DNS conditional forwarders → `10.0.1.68` for every `privatelink.*` zone in use (Section 11.5.3)
 - [ ] Validate resolution from a spoke VM: `nslookup <pe-fqdn>` must return the **private** IP, not the public IP
 - [ ] Validate resolution from on-prem: `nslookup <pe-fqdn>` from on-prem must also return the private IP
 
@@ -124,7 +124,7 @@ The IP Plan is **one specification published as three files**. Section numbers a
 - [ ] **Verify** no routing loops on NVA subnets
 - [ ] Test DNS resolution from spokes to Azure Private DNS Zones
 - [ ] Test DNS forwarding to on-premises DNS servers
-- [ ] **6.0 layout**: effective routes on a spoke NIC show **no user route for a hub prefix**; a spoke reaches a domain controller through the East-West hop in both directions; DNS resolves from a spoke and from on-premises without a firewall rule (Section 3.4.2)
+- [ ] Effective routes on a spoke NIC show **no user route for a hub prefix**; a spoke reaches a domain controller through the East-West hop in both directions; DNS resolves from a spoke and from on-premises without a firewall rule (Section 3.4.1)
 
 ---
 
@@ -146,7 +146,7 @@ The IP Plan is **one specification published as three files**. Section numbers a
 
 **Checklist**:
 1. Verify HA Ports enabled on all ILBs
-2. Verify `To-NVA-Internal-Direct` route (`10.0.5.0/24` → `Virtual Network`) exists in RT-Spoke-Workloads
+2. Verify RT-Spoke-Workloads has **no** route covering `10.0.5.0/24`: the reply to the NVA's SNAT address must follow the peering system route
 3. Confirm SNAT is configured on East-West NVA for spoke-to-spoke traffic
 4. Verify NVA SNATs to its internal interface IP (`10.0.5.x`)
 5. Check BGP propagation is disabled where required
@@ -173,7 +173,7 @@ The IP Plan is **one specification published as three files**. Section numbers a
 ### 18.5 Platform Cannot Reach Spokes
 
 **Checklist**:
-1. Verify RT-Platform-Workloads is applied to platform subnets
+1. Verify the platform VNet's route table (RT-Platform-Identity / -Management / -Security) is applied to its subnets
 2. Verify the destination spoke's **exact-prefix** route → `10.0.5.100` exists (a `/14` summary never fires, Section 7.6)
 3. Verify EW NVA allows platform-to-spoke traffic
 4. Check NSG-EW-Internal allows platform source IPs
@@ -217,11 +217,10 @@ The IP Plan is **one specification published as three files**. Section numbers a
 **Symptom**: VMs cannot resolve Azure Private DNS Zone records
 
 **Checklist**:
-1. Verify spoke VNet DNS servers point to DNS Resolver inbound endpoint IP (`10.0.32.4`)
+1. Verify spoke VNet DNS servers point to DNS Resolver inbound endpoint IP (`10.0.1.68`)
 2. Verify Private DNS Zones are linked to Hub VNet
-3. Verify the DNS forwarding ruleset is linked to the **Hub VNet** (the VNet hosting the resolver). Linking it to spoke VNets has **no effect** here: per the resolver's documented query process, a VNet configured with **custom DNS servers** (as all spokes are, pointing at `10.0.32.4`) does **not** consult its own ruleset links, the query is processed by the ruleset linked to the resolver's VNet.
-4. Check NVA allows DNS traffic (UDP/TCP 53) from spokes to DNS subnets
-5. DNS Resolver subnets use RT-Platform-Workloads for routing
+3. Verify the DNS forwarding ruleset is linked to the **Hub VNet** (the VNet hosting the resolver). Linking it to spoke VNets has **no effect** here: per the resolver's documented query process, a VNet configured with **custom DNS servers** (as all spokes are, pointing at `10.0.1.68`) does **not** consult its own ruleset links, the query is processed by the ruleset linked to the resolver's VNet.
+4. Check that no route table is associated with the DNS subnets and that no spoke route covers the hub (DNS is reached directly, Section 3.2.2)
 
 ### 18.10 Private Endpoint NSG Rules Not Working
 

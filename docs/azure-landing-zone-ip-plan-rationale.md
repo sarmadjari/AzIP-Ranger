@@ -1,7 +1,7 @@
 # Azure Landing Zone IP Plan – Design Rationale, CAF Alignment & Governance
 
 ## Document Control
-- **Version:** 6.0
+- **Version:** 6.1
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -42,12 +42,12 @@ VNets cannot span subscriptions; peering crosses them. The mapping below follows
 
 | ALZ construct | What lands there in this design |
 |---|---|
-| **Connectivity subscription** (Platform LZ, Connectivity MG) | The **Hub VNet** and everything in it: GatewaySubnet (ER/VPN gateways), Route Server, reserved Azure Firewall subnets, Bastion, NS/EW NVAs + ILBs, NVA management, Hub PE subnet, Shared-Services and Management /19 sections, **DNS Private Resolver + every `privatelink.*` Private DNS zone**, and the **single DDoS Network Protection plan**. |
-| **Identity** (Platform LZ) | The AD DS Domain Controllers (Subnet-DomainControllers `10.0.33.0/24`). CAF permits DCs either in the central hub ("If necessary, also deploy Active Directory domain controllers and DNS servers", traditional-topology page) or in a dedicated Identity-subscription VNet peered to the hub. **This design keeps them in the hub VNet** for DNS/latency simplicity; if your operating model requires Identity-subscription ownership, carve a peered Identity VNet from the platform-growth space (Section 2) and move `10.0.33.0/24` semantics there, routes/NSGs in this document transfer unchanged. **IP Plan 6.0** takes the second option by default: `vnet-identity-<region>` (`10.1.0.0/24`), peered to the hub; the hub-hosted placement is the 5.x layout (Section 3.4). |
-| **Management subscription** (Platform LZ) | The PaaS management estate (Log Analytics, Azure Automation accounts, Recovery Services vaults, Update Manager). Their **network touchpoints**: private endpoints and any management VMs, live in the hub's Management /19 subnets (Section 3.3), which physically sit in the Connectivity subscription because they share the Hub VNet. |
+| **Connectivity subscription** (Platform LZ, Connectivity MG) | The **Hub VNet** (`vnet-hub-<region>`, `10.0.0.0/19`) and everything in it: GatewaySubnet (ER/VPN gateways), Route Server, Azure Firewall subnets, Bastion, NS/EW NVAs + ILBs and the DNS Private Resolver. Always planned. Also the home of the DDoS plan and the Private DNS zones. |
+| **Identity subscription** (Platform LZ) | `vnet-identity-<region>` (`10.1.0.0/24`): the AD DS domain controllers (Subnet-DomainControllers `10.1.0.0/26`), peered to the hub. The ALZ reference implementation gives the identity subscription its own virtual network peered to the hub ([identity and access for landing zones](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/landing-zone/design-area/identity-access-landing-zones)). Optional: clear it when no domain controllers run in Azure (Section 3.3). |
+| **Management subscription** (Platform LZ) | `vnet-management-<region>` (`10.1.2.0/23`): monitoring, Key Vault endpoints, jump servers, automation, backup, update management and the platform private endpoints. The PaaS estate itself (Log Analytics, Automation accounts, Recovery Services vaults, Update Manager) needs no address space; this VNet holds its network touchpoints and the admin hosts. Optional (Section 3.3). |
 | **Corp management group** (Application LZs) | Every Prod/Dev/Test **spoke VNet** in this plan: internal-facing, hub-routed, no direct Internet exposure. One application landing zone (subscription) per workload **per environment**, vended with a spoke from the Section 4 pools. |
 | **Online management group** (Application LZs) | Public-facing workloads. Pattern: an Online spoke peers to the hub like any Corp spoke for east-west/egress, but its **inbound** L7 path is its own **Application Gateway (with WAF) deployed inside the spoke**: per CAF, L7 inbound NVAs are *not* shared hub services (Section 5 inbound note). Azure Front Door fronts multi-region/global entry. |
-| **Security subscription** (Platform LZ) | Microsoft Sentinel, Defender for Cloud and security tooling. **No address space is planned for it**: it consumes the platform through private endpoints and diagnostic settings. If it ever needs a VNet, vend it like the Identity VNet from platform-growth space (Section 2). |
+| **Security subscription** (Platform LZ) | Microsoft Sentinel, Defender for Cloud and security tooling. They need no address space, so **no VNet is planned by default**. Select `vnet-security-<region>` (`10.1.4.0/24`) when the security team runs its own log collectors, scanners or private endpoints (Section 3.3). |
 | **Sandbox management group** | **Never part of this plan.** CAF requires sandbox subscriptions to stay isolated: no peering to the hub or to any landing zone, no ExpressRoute/VPN ([sandbox environments](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/considerations/sandbox-environments)). Sandbox VNets take nothing from the Section 4 pools: in AzIP-Ranger give the spoke the type **Sandbox** (Section 22.1.2) and it is planned isolated, with a reused non-routable range, no peering, no routes and no place in any limit. Enforce the isolation with the *deny cross-subscription peering* policy. A spoke that only carries the `sandbox` environment label but is typed Corp or Online is flagged, because the plan would connect it. |
 | **Decommissioned management group** | A cancelled landing zone releases its IPAM reservation, its hub peering and its exact-prefix routes in the same change (Section 4.4, Section 17 Phase 5 vending step) **before** the subscription moves here. |
 | **Local management group** (Azure Local) | Out of scope: Azure Local clusters use on-premises address space. Treat their ranges as on-prem prefixes (Section 2.2 overlap gate). |
@@ -69,11 +69,11 @@ Every place this design knowingly departs from Microsoft's default guidance, wit
 
 | # | Deviation | Microsoft guidance | Why it is accepted here | Exit ramp |
 |---|---|---|---|---|
-| D-1 | Third-party NVAs inspect North-South and East-West | ALZ *Azure-native design alignment*; decide native versus third-party first (Design Guide Section 10.2) | Vendor feature requirements (TLS inspection depth, SD-WAN integration, existing operations) | `AzureFirewallSubnet` and its management subnet are reserved (Section 3.1); moving to Azure Firewall Premium is a routing cut-over (Section 20) |
-| D-2 | Workloads live in the hub VNet: domain controllers, monitoring, Key Vault private endpoints, jump servers and the Management section | *Avoid placing workloads in the hub; deploy them in a dedicated spoke for shared services* ([Azure Firewall hub-and-spoke routing](https://learn.microsoft.com/en-us/azure/firewall/firewall-multi-hub-spoke#hub-virtual-network-workloads)). The ALZ reference places AD DS in an Identity-subscription VNet peered to the hub | DNS and latency simplicity, one fewer peering hop for platform services. The price is the routing this document carries: exact-prefix hub routes with `*-Direct` exemptions (Section 7.1) and per-subnet platform routes on the GatewaySubnet (Section 7.0) | Carve an Identity VNet and a Shared-Services VNet from platform-growth space (Section 2), peer them like spokes and move the Section 3.2 / 3.3 subnets there. Spoke route tables then need only the Internet, other-spokes and on-prem routes **Closed by the 6.0 layout** (Section 3.4): it remains only where the 5.x layout is kept. |
-| D-3 | The hub VNet declares three `/19` prefixes (24,576 addresses) while roughly one sixth is subnetted (Section 15.2) | *Don't create large virtual networks* ([Plan for IP addressing](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing)) | Stable section anchors and a fixed set of three prefixes advertised over ExpressRoute; adding a prefix later costs a peering resync on every spoke (Section 2.2) | Declare only the used part of each section (`/20` + `/21` + `/22` for the reference layout) and keep the `/19`s as plan reservations. AzIP-Ranger's Auto mode already sizes the hub this way In the 6.0 layout the hub declares one `/19` and the platform VNets are right-sized (Section 3.4). |
-| D-4 | NVA management-plane egress (licensing, updates) is routed through the data-plane NVAs (`RT-NVA-Mgmt`, Section 7.7) | Vendor HA guidance usually expects an out-of-band management path | Management traffic is inspected like any platform flow | If the appliance must license or update before its data plane forwards (first boot, failed upgrade), remove `0.0.0.0/0` from `RT-NVA-Mgmt`, give the subnet its own egress (NAT gateway) and record the exception |
-| D-5 | East-West NVAs keep an External NIC and `Subnet-EW-External` that carry no data-plane traffic (Section 5) | The HA-NVA load-balancer pattern works for East-West with a single data NIC behind an internal load balancer with HA ports | Vendor images and licensing commonly assume a two-arm layout; the arm keeps parity with the North-South tier | Where the vendor supports one-arm deployment, drop the External NIC and the subnet (saves a `/24` and one NIC per instance). No route in Section 7 depends on it |
+| D-1 | Third-party NVAs inspect North-South and East-West | ALZ *Azure-native design alignment*; decide native versus third-party first (Design Guide Section 10.2) | Vendor feature requirements (TLS inspection depth, SD-WAN integration, existing operations) | `AzureFirewallSubnet` and its management subnet are reserved (Section 3.1); moving to Azure Firewall Premium is a routing cut-over (Section 20) Azure Firewall is the tool's default for new designs; third-party NVA tiers are a choice, no longer the starting point. |
+| D-2 | *(closed)* Platform workloads in the hub VNet | *Avoid placing workloads in the hub; deploy them in a dedicated spoke for shared services* ([Azure Firewall hub-and-spoke routing](https://learn.microsoft.com/en-us/azure/firewall/firewall-multi-hub-spoke#hub-virtual-network-workloads)). The ALZ reference places AD DS in an Identity-subscription VNet peered to the hub | No longer applies: the hub holds connectivity only, and identity, management and security each have their own optional VNet (Section 3) | - |
+| D-3 | The hub VNet declares a `/19` (8,192 addresses) while roughly one fifth is subnetted (Section 15.2) | *Don't create large virtual networks* ([Plan for IP addressing](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing)) | Stable anchors and a single hub prefix advertised over ExpressRoute; adding a prefix later costs a peering resync on every spoke (Section 2.2) | Use the tight declaration option, which declares only the space in use (Section 3.0). AzIP-Ranger's Auto mode already sizes the hub this way |
+| D-4 | NVA management-plane egress (licensing, updates) is routed through the data-plane NVAs (`RT-NVA-Mgmt`, Section 7.7) | Vendor HA guidance usually expects an out-of-band management path | Management traffic is inspected like any platform flow | If the appliance must license or update before its data plane forwards (first boot, failed upgrade), remove `0.0.0.0/0` from `RT-NVA-Mgmt`, give the subnet its own egress (NAT gateway) and record the exception the out-of-band management option removes the dependency (Section 7.7). |
+| D-5 | East-West NVAs keep an External NIC and `Subnet-EW-External` that carry no data-plane traffic (Section 5) | The HA-NVA load-balancer pattern works for East-West with a single data NIC behind an internal load balancer with HA ports | Vendor images and licensing commonly assume a two-arm layout; the arm keeps parity with the North-South tier | Where the vendor supports one-arm deployment, drop the External NIC and the subnet (saves a `/24` and one NIC per instance). No route in Section 7 depends on it the single-arm East-West option removes the idle arm (Section 6.1.1). |
 
 ---
 
@@ -151,7 +151,7 @@ Azure is retiring **default outbound access** (the implicit, unowned SNAT IP a V
 | Subnet family | Explicit egress method already present |
 |---|---|
 | Spoke workloads | UDR `0.0.0.0/0 → ILB-NS-Outbound` (Section 7.1); NS NVA owns public IPs |
-| Platform/Shared Services/Management | UDR `0.0.0.0/0 → ILB-NS-Outbound` (Sections 7.6-7.8) |
+| Platform VNets (identity, management, security) | UDR `0.0.0.0/0 → ILB-NS-Outbound` (Section 7.6) |
 | NS NVA external NICs | Instance-level Public IPs (Section 6) |
 | Gateway/Bastion/Firewall subnets | Azure-managed egress; not affected |
 
@@ -201,10 +201,10 @@ flowchart LR
     A["Spoke A VM<br/>10.4.0.x"] -->|"UDR: 10.4.0.0/14<br/>→ 10.0.5.100"| ILB["ILB-EW-Outbound<br/>10.0.5.100"]
     ILB --> NVA["EW NVA<br/>SNAT to 10.0.5.x"]
     NVA -->|"VNet peering<br/>(system routes)"| B["Spoke B VM<br/>10.4.4.x"]
-    B -.->|"Return path: replies to 10.0.5.x<br/>UDR 10.0.5.0/24 → Virtual Network<br/>(bypasses ILB, direct to NVA)"| NVA
+    B -.->|"Return path: replies to 10.0.5.x<br/>peering system route<br/>(no spoke route covers the hub)"| NVA
 ```
 
-> **Key**: The `To-NVA-Internal-Direct` route in `RT-Spoke-Workloads` ensures return traffic goes directly to the originating NVA instance, preserving session state in Active-Active scenarios.
+> **Key**: the spoke's reply is addressed to the NVA instance that SNAT'd the flow. No spoke route covers the hub, so it follows the peering system route straight to that instance, preserving session state in Active-Active scenarios.
 
 ### 13.3 On-Premises to Spoke
 
@@ -222,7 +222,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    DNS["DNS Resolver<br/>10.0.32.x"] -->|"UDR: exact spoke prefix<br/>e.g. 10.4.0.0/22 → 10.0.5.100"| RT["RT-Platform-Workloads"]
+    DC["Domain controller<br/>10.1.0.x (vnet-identity)"] -->|"UDR: To-Spokes<br/>10.4.0.0/14 → 10.0.5.100"| RT["RT-Platform-Identity"]
     RT --> ILB["ILB-EW-Outbound<br/>10.0.5.100"]
     ILB -->|"EW NVA inspection"| VM["Spoke VM<br/>10.4.x.x"]
 ```
@@ -231,9 +231,9 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    VM["Spoke VM<br/>10.4.x.x"] -->|"DNS query"| IN["DNS Inbound<br/>10.0.32.4"]
+    VM["Spoke VM<br/>10.4.x.x"] -->|"DNS query"| IN["DNS Inbound<br/>10.0.1.68"]
     IN --> AZ["Azure DNS"]
     AZ --> PZ["Private DNS Zones"]
-    AZ -->|"If not Azure DNS"| OUT["DNS Outbound<br/>10.0.32.20"]
+    AZ -->|"If not Azure DNS"| OUT["DNS Outbound<br/>10.0.1.84"]
     OUT --> EXT["On-Prem DNS<br/>or External"]
 ```

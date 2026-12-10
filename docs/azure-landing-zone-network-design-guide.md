@@ -79,12 +79,11 @@ Do not use these ranges in private network designs:
 2. Split supernet into regional blocks (example: /13 per region).
 3. Inside each region:
 - 1 hub block (platform connectivity services).
-- 1 platform shared services block.
-- 1 management block.
+- 1 platform VNet block (identity, management and security VNets, each optional).
 - 1 or more spoke pools by size class.
 - 1 explicit reserved growth block.
 
-Whether the hub, shared-services and management blocks are sections of one hub VNet (the companion IP Plan) or separate peered VNets (the ALZ reference, and Microsoft's advice to keep workloads out of the hub) is a recorded design decision: see IP Plan Section 1.2.4, deviation D-2 ([rationale & governance](azure-landing-zone-ip-plan-rationale.md)).
+The hub holds connectivity only. Identity, management and security get their own peered VNets, one per CAF platform subscription and each optional, in line with the ALZ reference and Microsoft's advice to keep workloads out of the hub (IP Plan Section 3).
 
 ### 6.4 Spoke Sizing Catalog (T-shirt)
 - Small: /24 (256 total addresses)
@@ -104,10 +103,9 @@ This is a sample blueprint that can be adapted to your approved enterprise range
 
 ### 7.2 Region A Internal Carve (Example)
 - Platform landing zone block: 10.0.0.0/16
-  - Hub VNet prefix, Connectivity section: 10.0.0.0/19
-  - Hub VNet prefix, Shared Services section: 10.0.32.0/19
-  - Hub VNet prefix, Management section: 10.0.64.0/19
-- Reserved platform growth: 10.1.0.0/16 + 10.2.0.0/15
+  - Hub VNet prefix (connectivity only): 10.0.0.0/19
+- Platform VNets: 10.1.0.0/16 (identity 10.1.0.0/24, management 10.1.2.0/23, security 10.1.4.0/24)
+- Reserved platform growth: 10.2.0.0/15
 - Spoke pool, Medium /22 and Large /20: 10.4.0.0/15
 - Spoke pool, Small /24: 10.6.0.0/16 (overflow 10.7.0.0/16)
 
@@ -140,10 +138,10 @@ Define routes by traffic class, not by ad-hoc prefixes:
   - 0.0.0.0/0 -> Hub security egress next hop (firewall or NVA ILB)
   - Hub VNet prefixes (EXACT match per declared prefix) -> Hub east-west next hop
   - On-prem supernet(s) -> Hub east-west/connected routing next hop
-- RT-Platform-Workloads and RT-GatewaySubnet:
+- Platform VNet route tables and RT-GatewaySubnet:
   - One route PER SPOKE with the spoke VNet's exact prefix -> Hub inspection next hop
   - Only where explicitly required and validated; avoid unnecessary custom routes
-  - RT-GatewaySubnet additionally: one route per platform subnet block that on-prem must reach through inspection (shared services, management, NVA management), never the whole hub prefix
+  - RT-GatewaySubnet additionally: one route per platform VNet (exact prefix) and one for the NVA management subnet, never the whole hub prefix
 
 ### 8.2.1 Route-specificity rule (mandatory)
 Azure selects routes by longest-prefix-match across ALL route sources first; the User > BGP > System priority applies only between routes with the identical prefix. VNet peering injects one system route per remote VNet address-space prefix. Therefore a UDR that must override reachability to a peered VNet MUST use a prefix exactly equal to (or more specific than) the peered VNet's prefix, summary routes (e.g., a /14 covering all spokes, or a /16 covering a hub that declares /19s) silently lose and traffic bypasses inspection. Budget UDRs accordingly: 400 per route table by default, 1,000 with AVNM-managed route tables. Reference: https://learn.microsoft.com/en-us/azure/virtual-network/virtual-networks-udr-overview#how-azure-selects-routes-for-traffic-routing
