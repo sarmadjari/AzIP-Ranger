@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#0a0a0a">
 <title>AzIP-Ranger · Azure Landing Zone Network Designer</title>
 <link rel="icon" href="data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'&gt;&lt;rect width='100' height='100' rx='20' fill='%230078d4'/&gt;&lt;circle cx='50' cy='32' r='12' fill='white'/&gt;&lt;circle cx='26' cy='70' r='10' fill='white' opacity='.85'/&gt;&lt;circle cx='74' cy='70' r='10' fill='white' opacity='.85'/&gt;&lt;path d='M50 44v10M50 54L26 60M50 54l24 6' stroke='white' stroke-width='4' fill='none'/&gt;&lt;/svg&gt;">
-<link rel="stylesheet" href="css/styles.css?v=2.8.0">
+<link rel="stylesheet" href="css/styles.css?v=2.9.0">
 </head>
 <body>
 <a class="skip-link" href="#results">Skip to results</a>
@@ -73,7 +73,7 @@
         <div class="field">
           <span class="label">Layout mode</span>
           <div class="seg" role="radiogroup" aria-label="Layout mode">
-            <label class="seg-opt"><input type="radio" name="az-mode" value="reference" checked><span>v5.2 Reference</span></label>
+            <label class="seg-opt"><input type="radio" name="az-mode" value="reference" checked><span data-ver-tpl="v{ipPlan} Reference">v5.3 Reference</span></label>
             <label class="seg-opt"><input type="radio" name="az-mode" value="auto"><span>Auto right-size</span></label>
           </div>
           <p class="hint" id="mode-hint">Reference = the documented /13-per-region template. Auto = packs only what you enable into the smallest aligned blocks.</p>
@@ -127,7 +127,7 @@
         <div class="arch-grid" role="radiogroup" aria-label="Security architecture">
           <label class="arch-opt"><input type="radio" name="sec-arch" value="dual" checked>
             <span class="arch-title">Dual-tier NVA</span>
-            <span class="arch-desc">v5.2 reference — North-South + East-West tiers</span>
+            <span class="arch-desc" data-ver-tpl="v{ipPlan} reference — North-South + East-West tiers">v5.3 reference — North-South + East-West tiers</span>
           </label>
           <label class="arch-opt"><input type="radio" name="sec-arch" value="single">
             <span class="arch-title">Single-tier NVA</span>
@@ -160,7 +160,7 @@
             </div>
             <div id="ew-groups" class="stack"></div>
           </div>
-          <p class="hint">Each tier holds an <b>ordered chain of NVA groups</b>: route tables send traffic to the <b>entry</b> group's VIP (.100); each group forwards to the next hop (.101, .102…) and SNATs to its internal NICs, so every chain segment stays flow-symmetric. <b>VMs:</b> 1 = single instance (NIC next hop — SPOF), 2–3 = active-active behind the group ILB, each NVA individually nameable. <b>VMSS:</b> autoscale min–max, dynamic instance IPs, the VIP is the anchor. Reorder with ↑↓. Full inventory + chain contract in the IP Plan tab.</p>
+          <p class="hint">Each tier holds an <b>ordered chain of NVA groups</b>: route tables send traffic to the <b>entry</b> group's VIP (.100); every further chained group gets its own /24 subnet (VIP .100 there) and the previous hop's route table forwards to it. Each group SNATs to its forwarding NIC, so every chain segment stays flow-symmetric. Standalone groups share the entry subnet on the VIP ladder (.101+). <b>VMs:</b> 1 = single instance (NIC next hop — SPOF), 2–3 = active-active behind the group ILB, each NVA individually nameable. <b>VMSS:</b> autoscale min–max, dynamic instance IPs, the VIP is the anchor. Reorder with ↑↓. Full inventory + chain contract in the IP Plan tab.</p>
 
           <div class="tier-row" id="azfw-add-block" hidden>
             <label class="check"><input type="checkbox" id="azfw-add"><span><b>Add Azure Firewall</b> to the <span id="azfw-add-arch">dual</span>-tier design <small>(chained inspection — the NVA tier(s) stay)</small></span></label>
@@ -277,6 +277,7 @@
         <div class="panel">
           <h3>Export Design</h3>
           <p class="hint">Everything is generated from the current configuration — re-export after any change.</p>
+          <p class="hint err" id="export-gate" role="status" aria-live="polite" hidden></p>
           <div class="export-grid">
             <button id="exp-md" class="btn primary" type="button">Markdown Report (.md)</button>
             <button id="exp-csv-all" class="btn" type="button">All-in-one (.csv) — VNets + Subnets + RTs + NSGs</button>
@@ -300,11 +301,11 @@
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <!-- bump ?v= on every release so browsers never serve a stale build -->
-<script src="js/version.js?v=2.8.0"></script>
-<script src="js/config.js?v=2.8.0"></script>
-<script src="js/cidr.js?v=2.8.0"></script>
-<script src="js/engine.js?v=2.8.0"></script>
-<script src="js/export.js?v=2.8.0"></script>
-<script src="js/app.js?v=2.8.0"></script>
+<script src="js/version.js?v=2.9.0"></script>
+<script src="js/config.js?v=2.9.0"></script>
+<script src="js/cidr.js?v=2.9.0"></script>
+<script src="js/engine.js?v=2.9.0"></script>
+<script src="js/export.js?v=2.9.0"></script>
+<script src="js/app.js?v=2.9.0"></script>
 </body>
 </html>

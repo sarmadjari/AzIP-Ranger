@@ -1,7 +1,7 @@
 # Why AzIP-Ranger: What It's Good At and What It Helps With
 
 > A plain-language companion to the two reference docs
-> ([IP Plan](azure-landing-zone-ip-plan.md) · [Network Design Guide](azure-landing-zone-network-design-guide.md)).
+> ([IP Plan](azure-landing-zone-ip-plan.md), published as reference · [rationale](azure-landing-zone-ip-plan-rationale.md) · [runbook](azure-landing-zone-ip-plan-runbook.md), and the [Network Design Guide](azure-landing-zone-network-design-guide.md)).
 > This file explains **the value** of the project; those two explain **the rules**.
 
 ---
@@ -105,7 +105,7 @@ better choice, see the [Highly Available NVAs](highly-available-nvas.md) deep-di
 - **Doc ↔ engine lockstep**: every rule in the design docs is encoded in the
   engine, and the exports are byte-identical across the browser, the CLI tool, and
   the tests.
-- **166-assertion test suite** including an **effective-route LPM simulator** that
+- **Test suite of 200+ assertions** (`node tests/run.js`, run in CI) including an **effective-route LPM simulator** that
   replays real flows (spoke→spoke, on-prem→spoke, spoke→PE) and proves traffic is
   actually inspected and symmetric.
 - **100% client-side**: no server, no telemetry; your design never leaves the

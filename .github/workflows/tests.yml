@@ -1,0 +1,27 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    name: Engine, routing simulation and version sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # Zero dependencies: the engine, serializers and tests are plain Node.
+      - name: Engine + effective-route simulation tests
+        run: node tests/run.js
+
+      - name: Cache-busting tags match js/version.js
+        run: node tools/sync-version.js --check

@@ -1,14 +1,14 @@
 # Azure Landing Zone Network Design Guide
 
 ## Document Control
-- **Version:** 1.2
+- **Version:** 1.3
 - **Created:** 2025-07-04
-- **Last updated:** 2026-06-14
+- **Last updated:** 2026-12-10
 
 ## 1. Purpose
 This guide provides a practical, implementation-ready blueprint for designing Azure Landing Zone networking effectively and efficiently. It aligns architecture choices, IP planning, route tables, and NSG controls so platform teams can scale without readdressing or routing rework.
 
-This guide is designed to complement detailed IP plans (such as the companion [IP Plan](azure-landing-zone-ip-plan.md)) by defining the core standard and operating model. The deep-dive on highly available NVAs lives in [Highly Available NVAs](highly-available-nvas.md).
+This guide is designed to complement detailed IP plans (such as the companion [IP Plan](azure-landing-zone-ip-plan.md), with its [rationale](azure-landing-zone-ip-plan-rationale.md) and [runbook](azure-landing-zone-ip-plan-runbook.md) files) by defining the core standard and operating model. The deep-dive on highly available NVAs lives in [Highly Available NVAs](highly-available-nvas.md).
 
 ## 2. Source Alignment (Microsoft Learn)
 This guide is aligned to the following Microsoft guidance:
@@ -20,6 +20,10 @@ This guide is aligned to the following Microsoft guidance:
 - https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing
 - https://learn.microsoft.com/en-us/azure/virtual-network/virtual-networks-udr-overview#how-azure-selects-routes-for-traffic-routing
 - https://learn.microsoft.com/en-us/azure/architecture/networking/guide/network-virtual-appliance-high-availability
+- https://learn.microsoft.com/en-us/azure/firewall/firewall-multi-hub-spoke
+- https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/landing-zone/design-area/resource-org-management-groups
+- https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/considerations/sandbox-environments
+- https://learn.microsoft.com/en-us/azure/virtual-network-manager/concept-ip-address-management
 
 ## 3. Design Principles Applied
 1. Subscription and network boundaries are intentional and policy-driven.
@@ -47,18 +51,20 @@ This guide is aligned to the following Microsoft guidance:
 - Connectivity MG: Hosts hub networking services (gateways, firewall, DNS private resolver, shared routing services).
 - Corp MG: Internal/private workloads that require controlled hybrid routing.
 - Online MG: Public-facing workloads isolated from Corp blast radius, with controlled communication back to internal services.
+- Sandbox MG: Experimentation subscriptions. Isolated by design: never peered to the hub or to a landing zone, no ExpressRoute/VPN, address space not taken from the routable pools.
+- Platform subscriptions: Connectivity (the hub), Identity (domain controllers, in the ALZ reference a VNet of its own peered to the hub), Management and Security (PaaS estates whose network touchpoints are private endpoints).
 
 This separation is mandatory for policy clarity and reduced attack surface.
 
 ## 6. IP Address Planning Standard
 
 ### 6.1 Non-Negotiable Rules
-1. Use RFC1918 address space for private Azure VNets.
+1. Use RFC1918 address space for private Azure VNets (Azure also treats RFC 6598 `100.64.0.0/10` as private; use it only when RFC1918 space is exhausted).
 2. Never allow overlap between on-prem, Azure regions, and landing zones.
 3. Reserve growth blocks per region and per workload class.
 4. Account for Azure subnet reservation of 5 IPs in every subnet.
 5. Avoid over-allocating large VNets without evidence-based need.
-6. Maintain a central IPAM source of truth with API integration.
+6. Maintain a central IPAM source of truth with API integration (Azure Virtual Network Manager IPAM or the open-source Azure IPAM).
 
 ### 6.2 Address Exclusions
 Do not use these ranges in private network designs:
@@ -70,13 +76,15 @@ Do not use these ranges in private network designs:
 
 ### 6.3 Regional Allocation Model (Recommended)
 1. Enterprise allocates a global Azure supernet (example: 10.0.0.0/12).
-2. Split supernet into regional blocks (example: /14 per region).
+2. Split supernet into regional blocks (example: /13 per region).
 3. Inside each region:
 - 1 hub block (platform connectivity services).
 - 1 platform shared services block.
 - 1 management block.
 - 1 or more spoke pools by size class.
 - 1 explicit reserved growth block.
+
+Whether the hub, shared-services and management blocks are sections of one hub VNet (the companion IP Plan) or separate peered VNets (the ALZ reference, and Microsoft's advice to keep workloads out of the hub) is a recorded design decision: see IP Plan Section 1.2.4, deviation D-2 ([rationale & governance](azure-landing-zone-ip-plan-rationale.md)).
 
 ### 6.4 Spoke Sizing Catalog (T-shirt)
 - Small: /24 (256 total addresses)
@@ -86,21 +94,22 @@ Do not use these ranges in private network designs:
 Use this catalog in subscription vending and landing zone provisioning workflows.
 
 ## 7. Reference CIDR Blueprint (Example)
-This is a sample blueprint that can be adapted to your approved enterprise ranges.
+This is a sample blueprint that can be adapted to your approved enterprise ranges. The values match the companion IP Plan (Sections 2-4).
 
 ### 7.1 Enterprise and Regional Blocks
 - Azure enterprise supernet: 10.0.0.0/12
-- Region A platform and spokes: 10.0.0.0/14
-- Region B platform and spokes: 10.4.0.0/14
-- Reserved future regions: 10.8.0.0/13
+- Region A platform and spokes: 10.0.0.0/13
+- Region B (reserved, identical template): 10.8.0.0/13
+- Further regions: a new non-overlapping block, reserved in IPAM first
 
 ### 7.2 Region A Internal Carve (Example)
-- Hub connectivity VNet: 10.0.0.0/19
-- Shared services VNet: 10.0.32.0/19
-- Management VNet: 10.0.64.0/19
-- Spoke pool (prod medium): 10.0.128.0/17
-- Spoke pool (non-prod small): 10.1.0.0/16
-- Reserved growth: 10.1.128.0/17
+- Platform landing zone block: 10.0.0.0/16
+  - Hub VNet prefix, Connectivity section: 10.0.0.0/19
+  - Hub VNet prefix, Shared Services section: 10.0.32.0/19
+  - Hub VNet prefix, Management section: 10.0.64.0/19
+- Reserved platform growth: 10.1.0.0/16 + 10.2.0.0/15
+- Spoke pool, Medium /22 and Large /20: 10.4.0.0/15
+- Spoke pool, Small /24: 10.6.0.0/16 (overflow 10.7.0.0/16)
 
 ### 7.3 Hub Subnet Pattern (Example)
 - GatewaySubnet: /26
@@ -134,12 +143,16 @@ Define routes by traffic class, not by ad-hoc prefixes:
 - RT-Platform-Workloads and RT-GatewaySubnet:
   - One route PER SPOKE with the spoke VNet's exact prefix -> Hub inspection next hop
   - Only where explicitly required and validated; avoid unnecessary custom routes
+  - RT-GatewaySubnet additionally: one route per platform subnet block that on-prem must reach through inspection (shared services, management, NVA management), never the whole hub prefix
 
 ### 8.2.1 Route-specificity rule (mandatory)
 Azure selects routes by longest-prefix-match across ALL route sources first; the User > BGP > System priority applies only between routes with the identical prefix. VNet peering injects one system route per remote VNet address-space prefix. Therefore a UDR that must override reachability to a peered VNet MUST use a prefix exactly equal to (or more specific than) the peered VNet's prefix, summary routes (e.g., a /14 covering all spokes, or a /16 covering a hub that declares /19s) silently lose and traffic bypasses inspection. Budget UDRs accordingly: 400 per route table by default, 1,000 with AVNM-managed route tables. Reference: https://learn.microsoft.com/en-us/azure/virtual-network/virtual-networks-udr-overview#how-azure-selects-routes-for-traffic-routing
 
 ### 8.2.2 NVA chaining rule
 Azure forwards on destination IP against the subnet's effective routes; guest-OS next hops toward another appliance in the same subnet are not honored. Chain multiple inline appliance groups only via (a) per-group subnets with per-subnet UDR cascades, (b) Gateway Load Balancer for public/North-South insertion, or (c) vendor overlay tunnels, never via same-subnet OS routing. Keep chains at 2-3 elements.
+
+### 8.2.3 Hub-prefix rule (mandatory)
+Never steer a whole hub VNet prefix from the GatewaySubnet, and never let a GatewaySubnet route overlap the GatewaySubnet's own range: the gateways' control traffic would be sent to the inspector. When spoke route tables steer a hub prefix (needed to inspect spoke-to-hub-workload traffic while workloads live in the hub), add more-specific direct routes for every subnet that answers from its own addresses: the NVA internal subnets, AzureFirewallSubnet and AzureBastionSubnet. Otherwise replies to SNAT'd flows are sent to the inspector VIP instead of the instance that owns the session. Keeping workloads out of the hub removes the need for this rule altogether. Reference: https://learn.microsoft.com/en-us/azure/firewall/firewall-multi-hub-spoke#hub-virtual-network-workloads
 
 ### 8.3 BGP Propagation Rules
 1. Use BGP propagation carefully where gateway-learned routes are desired.
@@ -194,7 +207,7 @@ Choose the inspection HA pattern before sizing load balancers, driven by two que
 ### 10.3 Symmetry is an appliance-layer property
 The load-balancer count does not determine symmetry, the appliance does. A stateful third-party NVA must use exactly **one** symmetry mechanism per tier — **SNAT**, **active-passive**, or **active-active with vendor session-state sync** (mechanism trade-offs in [Highly Available NVAs](highly-available-nvas.md)). Two scope rules that are routinely overstated:
 - **HA Ports preserves symmetry only when both directions of a flow traverse the same internal load balancer** (the east-west force-tunnel pattern, IP Plan Section 6.7). It is **not** the symmetry mechanism for internet north-south, which spans a separate public LB and the internal ILB and therefore requires SNAT or Gateway Load Balancer.
-- **Each stateful tier in a chain solves symmetry independently.** An upstream tier (for example an SD-WAN or routing group) does not make a downstream firewall tier symmetric; every chained group must SNAT or keep both legs on its own ILB (IP Plan Sections 20.1, 20.3).
+- **Each stateful tier in a chain solves symmetry independently.** An upstream tier (for example an SD-WAN or routing group) does not make a downstream firewall tier symmetric; every chained group must SNAT or keep both legs on its own ILB (IP Plan Sections 19.1, 19.3).
 
 ## 11. DNS and Private Endpoint Considerations
 1. Use Azure Private DNS and Private Resolver with dedicated delegated subnets where applicable.
@@ -215,6 +228,7 @@ Validate these limits during design and quarterly review:
 - Gateway throughput and tunnel limits
 - Firewall/NVA throughput and connection scale
 - Route table and NSG rule scale limits
+- User-defined routes per route table (400 by default, 1,000 when the table is managed by Azure Virtual Network Manager)
 
 ## 14. Validation and Operational Runbook
 
@@ -275,6 +289,7 @@ Validate these limits during design and quarterly review:
 8. Never expect a summary UDR to override a more-specific peering system route, steering routes must match the peered VNet prefix exactly (see 8.2.1).
 9. Never design NVA-to-NVA forwarding inside one subnet, Azure routes by destination via effective routes only (see 8.2.2).
 10. Always start NVA HA design with the native-vs-third-party decision; if you deploy a stateful third-party NVA, solve symmetry at the appliance (SNAT, active-passive, or session sync) and never assume HA Ports alone guarantees symmetry for internet north-south (see 10.2, 10.3).
+11. Never route a whole hub prefix from the GatewaySubnet, and always exempt inspector and Bastion subnets when a spoke route covers a hub prefix (see 8.2.3).
 
 ## 17. Final Recommendation
 For most enterprises starting or standardizing landing zones:
