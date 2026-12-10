@@ -1174,7 +1174,8 @@
     const spX = 624, spW = 188;
     const CH_LABEL = 6.6, CH_SUB = 6.0, CH_TINY = 5.4;   // px per char approximations
 
-    /* chips, each may carry 1 or 2 subtitle lines */
+    /* chips: a title and subtitle lines. Every chip names the subnet range(s) it lives in,
+       so the hub reads like the VNets on the right: a name and its addresses.            */
     const chips = [];
     const chipW = hubW - 28;
     const subBudget = chipW - 24;
@@ -1193,9 +1194,10 @@
     /* cls: "" | "dg-ns" | "dg-ew", colors the chip border per traffic plane */
     const addChip = (label, sub, cls, opts) => chips.push({
       label: fitPx(label, chipW - 28, CH_LABEL),
-      subs: sub ? wrapSub(sub) : [],
+      subs: [].concat(sub || []).filter(Boolean).flatMap(wrapSub),
       cls: cls || "",
-      tip: sub ? `${label}, ${sub}` : label,
+      tip: [label].concat(sub || []).filter(Boolean).join(", "),
+      gw: !!(opts && opts.gw),
       egress: !!(opts && opts.egress),
       egName: (opts && opts.egName) || "",
       inbound: !!(opts && opts.inbound),
@@ -1204,8 +1206,15 @@
 
     if (state.connectivity.expressRoute || state.connectivity.vpn) {
       const g = hubSubs.find(x => x.key === "gw");
-      addChip("Gateway subnet, " + [state.connectivity.expressRoute && "ER", state.connectivity.vpn && "VPN"].filter(Boolean).join(" + "), g ? g.cidr : "");
+      addChip("Gateway subnet, " + [state.connectivity.expressRoute && "ER", state.connectivity.vpn && "VPN"].filter(Boolean).join(" + "), g ? g.cidr : "", "", { gw: true });
     }
+    const subOf = (k) => hubSubs.find(x => x.key === k);
+    /* the subnets an NVA group's NICs live in: internal, and external or forward when it has one */
+    const groupNets = (g) => `int ${g.intSubnet}` + (g.extSubnet ? ` · ${/forward/i.test(g.extName || "") ? "fwd" : "ext"} ${g.extSubnet}` : "");
+    const fwNets = () => {
+      const a = subOf("azfw"), m = state.security.azfwMgmt !== false ? subOf("azfwm") : null;
+      return a ? `AzureFirewallSubnet ${a.cidr}` + (m ? ` · mgmt ${m.cidr}` : "") : "";
+    };
     if (plan.nva.tiers.length) {
       const grpTxt = (g) => g.vmss ? `VMSS ${g.scale.min}–${g.scale.max}` : `${g.count}× ${g.ha ? "HA" : "single"}`;
       const inb = plan.inbound;
@@ -1233,25 +1242,31 @@
           const opts = isEgress ? { egress: true, egName: full, inbound: !!sharedIn, inName: full } : null;
           const num = numbered ? `${si + 1}. ` : "";
           if (item.azfw) {
-            addChip(`${num}Azure Firewall${suffix}`, `private IP ${plan.azfw.ip}`, cls, opts);
+            addChip(`${num}Azure Firewall${suffix}`, [`private IP ${plan.azfw.ip}`, fwNets()], cls, opts);
           } else {
             const g = item.g;
-            addChip(`${num}${name} (${grpTxt(g)})${suffix}`, `${g.hop.label} ${g.hop.ip}`, cls, opts);
+            addChip(`${num}${name} (${grpTxt(g)})${suffix}`, [`${g.hop.label} ${g.hop.ip}`, groupNets(g)], cls, opts);
           }
         });
-        solosG.filter(g => g.inbound).forEach(g => addChip(`${g.display} (${grpTxt(g)})`, `${g.plbName}, public → workloads`, cls, { inbound: true, inName: g.display }));
-        solosG.filter(g => !g.inbound).forEach(g => addChip(`${g.display} (${grpTxt(g)}) · ${internet ? "explicit proxy" : "direct access"}`, `${g.hop.label} ${g.hop.ip}`, cls));
+        solosG.filter(g => g.inbound).forEach(g => addChip(`${g.display} (${grpTxt(g)})`, [`${g.plbName} (public)`, groupNets(g)], cls, { inbound: true, inName: g.display }));
+        solosG.filter(g => !g.inbound).forEach(g => addChip(`${g.display} (${grpTxt(g)}) · ${internet ? "explicit proxy" : "direct access"}`, [`${g.hop.label} ${g.hop.ip}`, groupNets(g)], cls));
       });
     }
     if (plan.azfw && !plan.azfw.chain) {
-      addChip(`Azure Firewall, ${plan.azfw.role}`, `private IP ${plan.azfw.ip}`, "", arch === "azfw" ? { egress: true, egName: "Azure Firewall" } : null);
+      addChip(`Azure Firewall, ${plan.azfw.role}`, [`private IP ${plan.azfw.ip}`, fwNets()], "", arch === "azfw" ? { egress: true, egName: "Azure Firewall" } : null);
     }
     /* the hub box lists only what lives in the hub; platform VNets are drawn on the right */
-    const svcBits = [state.services.dns && "DNS Resolver", state.services.bastion && "Bastion"].filter(Boolean);
-    if (svcBits.length) addChip("Hub services", svcBits.join(" · "));
+    const svcLines = [
+      state.services.bastion && subOf("bastion") && `Bastion ${subOf("bastion").cidr}`,
+      state.services.dns && subOf("dnsin") && `DNS Resolver ${subOf("dnsin").cidr}${subOf("dnsout") ? " + " + subOf("dnsout").cidr : ""}`,
+      subOf("rs") && `Route Server ${subOf("rs").cidr}`,
+      subOf("nvam") && `NVA management ${subOf("nvam").cidr}`,
+    ].filter(Boolean);
+    if (svcLines.length) addChip("Hub services", svcLines);
 
     const chipH = (c) => 22 + c.subs.length * 12;
-    const hubH = Math.max(80, 30 + chips.reduce((a, c) => a + chipH(c) + 8, 0) + 8);
+    const legendH = arch === "dual" ? 14 : 0;         // N-S / E-W colour legend, under the chips
+    const hubH = Math.max(80, 30 + chips.reduce((a, c) => a + chipH(c) + 8, 0) + 8 + legendH);
     // spokes are centered against the hub's height
     const nSandboxDg = plan.sandbox ? plan.sandbox.vnets.length : 0;
     const nPlatDg = spokes.filter(sp => sp.type === "platform").length;
@@ -1259,12 +1274,13 @@
     const spokesBlockH = Math.max(spokes.length, 1) * 52 + (allSpokes.length > COLLAPSED ? 30 : 0) + (nSandboxDg ? 20 : 0) + platGap;
     const spStart = Math.max(36, hubY + hubH / 2 - spokesBlockH / 2);
     const yOfSpoke = (i) => spStart + i * 52 + (i >= nPlatDg ? platGap : 0);
-    const H = Math.max(300, hubY + hubH + 40, spStart + spokesBlockH + 40);
+    let H = Math.max(300, hubY + hubH + 40, spStart + spokesBlockH + 40);
 
     let inner = "", iy = hubY + 26;
-    let egressY = null, egressName = null, inboundY = null, inboundName = null;
+    let egressY = null, egressName = null, inboundY = null, inboundName = null, gwY = null;
     chips.forEach(c => {
       const h = chipH(c);
+      if (c.gw) gwY = iy + h / 2;
       if (c.egress) { egressY = iy + h / 2; egressName = c.egName; }
       if (c.inbound && inboundY == null) { inboundY = iy + h / 2; inboundName = c.inName; }
       inner += `<g><title>${esc(c.tip)}</title>
@@ -1276,12 +1292,22 @@
       iy += h + 8;
     });
 
-    /* left column: internet + on-prem */
-    const leftW = 156;
-    const netH = 56;
-    // the Internet box aligns with the chain's actual egress element
-    const netY = egressY != null ? Math.min(Math.max(20, egressY - netH / 2), H - netH - 20) : 24;
-    let opY = Math.max(netY + netH + 28, Math.min(H - 130, hubY + hubH / 2 - 20));
+    /* left column. On-Premises sits level with the gateway subnet, where its links land;
+       the Internet box sits level with the element that egresses. The gateway chip is always
+       above the inspection chips, so On-Premises is the upper box and no line crosses another. */
+    const leftW = 156, netH = 56, boxGap = 22;
+    const hasOp = !!s.onpremCount;
+    const opH = hasOp ? 34 + Math.min(plan.onprem.length, 3) * 14 + (plan.onprem.length > 3 ? 14 : 0) : 0;
+    const netAnchor = egressY != null ? egressY : inboundY != null ? inboundY : hubY + hubH / 2;
+    let netY = netAnchor - netH / 2, opY = 0;
+    if (hasOp) {
+      opY = (gwY != null ? gwY : hubY + 44) - opH / 2;
+      const clash = opY + opH + boxGap - netY;
+      if (clash > 0) { opY -= clash / 2; netY += clash / 2; }      // share the shift, so both links stay gentle
+      if (opY < 16) { netY += 16 - opY; opY = 16; }
+    }
+    netY = Math.max(16, netY);
+    H = Math.max(H, netY + netH + 24);
     /* outbound and inbound are different paths: name where each one meets the hub */
     const nOnline = s.onlineSpokes || 0;
     const outSub = arch === "none" ? "out: NAT GW / public IPs" : egressName ? `out: ${egressName}` : "out: no egress path";
@@ -1294,35 +1320,33 @@
       <text x="${24 + leftW / 2}" y="${netY + 19}" text-anchor="middle" class="dg-label">Internet</text>
       <text x="${24 + leftW / 2}" y="${netY + 33}" text-anchor="middle" class="dg-tiny">${esc(fitPx(outSub, leftW - 12, CH_TINY))}</text>
       <text x="${24 + leftW / 2}" y="${netY + 46}" text-anchor="middle" class="dg-tiny">${esc(fitPx(inSub, leftW - 12, CH_TINY))}</text></g>`;
-    const netLine = (y0, y1, cls, tip) => {
-      const x0 = 24 + leftW;
-      return `<g><title>${esc(tip)}</title><path class="dg-line ${cls}" d="M${x0} ${y0} C ${x0 + 30} ${y0}, ${hubX - 30} ${y1}, ${hubX} ${y1}"></path></g>`;
-    };
-    const bothAtOne = egressY != null && inboundY != null && Math.abs(egressY - inboundY) < 1;
+    /* a link from a left box to the hub edge: straight when both ends are level, a soft curve otherwise */
+    const gapL = 24 + leftW, gapR = hubX, midX = (gapL + gapR) / 2;
+    const link = (y0, y1, cls, tip, label, labelDy) =>
+      `<g><title>${esc(tip)}</title><path class="dg-line ${cls}" d="M${gapL} ${y0} C ${gapL + 30} ${y0}, ${gapR - 30} ${y1}, ${gapR} ${y1}"></path>` +
+      (label ? `<text x="${midX}" y="${(y0 + y1) / 2 + labelDy}" text-anchor="middle" class="dg-tiny">${esc(fitPx(label, gapR - gapL - 10, CH_TINY))}</text>` : "") + `</g>`;
     let leftLines = "";
-    if (egressY != null) leftLines += netLine(netY + netH / 2 - 9, egressY - (bothAtOne ? 5 : 0), "dashed", `Outbound path, exits at ${egressName || ""}`);
-    if (inboundY != null) leftLines += netLine(netY + netH / 2 + 9, inboundY + (bothAtOne ? 5 : 0), "accent", inTip);
-    if (s.onpremCount) {
-      const opH = 34 + Math.min(plan.onprem.length, 3) * 14 + (plan.onprem.length > 3 ? 14 : 0);
+    {
+      // one line leaves from the middle of the box; two lines share it, 9 px either side
+      const both = egressY != null && inboundY != null;
+      const same = both && Math.abs(egressY - inboundY) < 1;
+      const mid = netY + netH / 2;
+      if (egressY != null) leftLines += link(mid - (both ? 9 : 0), egressY - (same ? 5 : 0), "dashed", `Outbound path, exits at ${egressName || ""}`);
+      if (inboundY != null) leftLines += link(mid + (both ? 9 : 0), inboundY + (same ? 5 : 0), "accent", inTip);
+    }
+    if (hasOp) {
       left += `<rect x="24" y="${opY}" width="${leftW}" height="${opH}" rx="8" class="dg-box"></rect>
         <text x="${24 + leftW / 2}" y="${opY + 18}" text-anchor="middle" class="dg-label">On-Premises</text>` +
         plan.onprem.slice(0, 3).map((o, i) => `<text x="${24 + leftW / 2}" y="${opY + 32 + i * 14}" text-anchor="middle" class="dg-sub">${esc(fitPx(o.cidr, leftW - 14, CH_SUB))}</text>`).join("") +
         (plan.onprem.length > 3 ? `<text x="${24 + leftW / 2}" y="${opY + 32 + 3 * 14}" text-anchor="middle" class="dg-tiny">+${plan.onprem.length - 3} more</text>` : "");
-      // hybrid links: ER solid; VPN dashed when it is the backup of ER, solid when alone
-      const gapL = 24 + leftW, gapR = hubX;
-      const midX = (gapL + gapR) / 2;
+      // hybrid links end at the gateway subnet: ER solid; VPN dashed when it backs ER up, solid when alone
       const er = state.connectivity.expressRoute, vpn = state.connectivity.vpn;
+      const opMid = opY + opH / 2, gwAt = gwY != null ? gwY : opMid;
       if (er && vpn) {
-        leftLines += `<g><title>ExpressRoute, primary path</title>
-            <path class="dg-line accent" d="M${gapL} ${opY + 20} H ${gapR}"></path>
-            <text x="${midX}" y="${opY + 14}" text-anchor="middle" class="dg-tiny">${esc(fitPx("ER", gapR - gapL - 10, CH_TINY))}</text></g>
-          <g><title>VPN, backup path</title>
-            <path class="dg-line accent dashed" d="M${gapL} ${opY + 40} H ${gapR}"></path>
-            <text x="${midX}" y="${opY + 54}" text-anchor="middle" class="dg-tiny">${esc(fitPx("VPN · backup", gapR - gapL - 10, CH_TINY))}</text></g>`;
+        leftLines += link(opMid - 9, gwAt - 5, "accent", "ExpressRoute, primary path, to the gateway subnet", "ER", -5) +
+                     link(opMid + 9, gwAt + 5, "accent dashed", "VPN, backup path, to the gateway subnet", "VPN · backup", 14);
       } else if (er || vpn) {
-        leftLines += `<g><title>${er ? "ExpressRoute" : "VPN"}, primary path</title>
-            <path class="dg-line accent" d="M${gapL} ${opY + 26} H ${gapR}"></path>
-            <text x="${midX}" y="${opY + 19}" text-anchor="middle" class="dg-tiny">${esc(fitPx(er ? "ER" : "VPN", gapR - gapL - 10, CH_TINY))}</text></g>`;
+        leftLines += link(opMid, gwAt, "accent", `${er ? "ExpressRoute" : "VPN"}, primary path, to the gateway subnet`, er ? "ER" : "VPN", -5);
       }
     }
 
@@ -1351,8 +1375,9 @@
     const svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Network topology diagram">
       ${leftLines}${rightLines}
       <rect x="${hubX}" y="${hubY}" width="${hubW}" height="${hubH}" rx="10" class="dg-box dg-hub"><title>${esc(plan.hub.name)}, ${esc(plan.hub.prefixes.join(" + "))}</title></rect>
-      <text x="${hubX + 14}" y="${hubY + 18}" class="dg-label">${esc(fitPx("Hub VNet · " + plan.hub.name, hubW - (arch === "dual" ? 130 : 100), CH_LABEL))}<title>${esc(plan.hub.name)}</title></text>
-      <text x="${hubX + hubW - 14}" y="${hubY + 18}" text-anchor="end" class="dg-sub">${arch === "dual" ? `<tspan class="dgc-ns">●</tspan> N-S <tspan class="dgc-ew">●</tspan> E-W` : esc(plan.hub.prefixes[0] || "") + (plan.hub.prefixes.length > 1 ? ` +${plan.hub.prefixes.length - 1}` : "")}</text>
+      <text x="${hubX + 14}" y="${hubY + 18}" class="dg-label">${esc(fitPx("Hub VNet · " + plan.hub.name, hubW - 112, CH_LABEL))}<title>${esc(plan.hub.name)}, Connectivity subscription</title></text>
+      <text x="${hubX + hubW - 14}" y="${hubY + 18}" text-anchor="end" class="dg-sub"><title>Address space of the hub VNet</title>${esc((plan.hub.prefixes[0] || "") + (plan.hub.prefixes.length > 1 ? ` +${plan.hub.prefixes.length - 1}` : ""))}</text>
+      ${legendH ? `<text x="${hubX + hubW - 14}" y="${hubY + hubH - 8}" text-anchor="end" class="dg-sub"><tspan class="dgc-ns">●</tspan> N-S <tspan class="dgc-ew">●</tspan> E-W</text>` : ""}
       ${inner}${left}${right}
       ${nPlatDg ? `<text x="${spX + spW / 2}" y="${Math.max(16, spStart - 12)}" text-anchor="middle" class="dg-tiny">${esc(fitPx("platform VNets, peered to the hub", spW + 40, CH_TINY))}</text>` : ""}
       <text x="${spX + spW / 2}" y="${nPlatDg ? yOfSpoke(nPlatDg) - 10 : Math.max(16, spStart - 12)}" text-anchor="middle" class="dg-tiny">${esc(fitPx(`spokes, peered, ${arch !== "none" ? "transit via hub inspection" : "no transit"}`, spW + 40, CH_TINY))}</text>
