@@ -1,7 +1,7 @@
 # Azure Landing Zone – IP Addressing Scheme & Network Security Design
 
 ## Document Control
-- **Version:** 5.3
+- **Version:** 5.4
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -280,7 +280,7 @@ Address allocation is an **API-driven step inside subscription vending**, not a 
 | Request sizing | Application teams request by **T-shirt size** (Section 4.1.1) through the vending pipeline; the pipeline maps S/M/L → pool → next slot per the Section 4.1.1 allocation rules. |
 | IaC integration | The vending pipeline calls the IPAM **reservation API** before `terraform plan` (Terraform external/HTTP data source or Bicep deployment script) and injects the reserved CIDR into the spoke module, no human picks an address. With AVNM IPAM the VNet simply allocates from its pool at creation. Plan-time checks in the pipeline (overlap, pool membership, single prefix) then validate the result. |
 | Structure | Organize IPAM blocks by **region → environment → workload archetype** mirroring Section 2/Section 4 exactly, so the inventory *is* this document's tables, live. |
-| Decommissioning | Workload offboarding **releases the reservation** in the same pipeline run that destroys the spoke; freed /22 and /24 slots return to their pool's free list (the two-pointer Large/Medium scheme in Section 4.1.1 stays fragmentation-free because releases re-enter the correct end). |
+| Decommissioning | Workload offboarding **releases the reservation** in the same pipeline run that destroys the spoke; freed /22 and /24 slots return to their pool's free list (the two-pointer Large/Medium scheme in Section 4.1.1 stays fragmentation-free because releases re-enter the correct end). In AzIP-Ranger, lock every deployed spoke (Section 22.1.1): the freed slot is then reused by the next spoke of that size and no deployed range moves. |
 
 ---
 
@@ -1076,6 +1076,23 @@ Spokes are a list of `{ name, environment, size }`, environments are **labels, n
 - **Reference mode** allocates **by size** into the standard pools: M+L → `10.4.0.0/15` (two-pointer: M bottom-up, L top-down), S → `10.6.0.0/16` with `10.7.0.0/16` as overflow. Custom prefixes require Auto mode.
 - **Auto mode** creates one right-sized pool per environment (next-power-of-two, optional ≈2× headroom); prefixes ≤ /20 fill top-down, the rest bottom-up by ascending prefix.
 
+#### 22.1.1 Locked spokes
+
+Allocation is recomputed on every change, so an unlocked spoke can receive a different range when a spoke before it is removed or resized. That is fine while planning and unacceptable once a VNet is deployed: a virtual network cannot change its address range without being rebuilt. **Locking** a spoke stores its range in the design and takes it out of the recomputation.
+
+| Rule | Behaviour |
+|---|---|
+| Locked range | Taken exactly as stored. Never moved by adding, removing, resizing or reordering other spokes, nor by hub changes. |
+| Unlocked spokes | Re-packed around the locked ones on every build: Medium and Small into the lowest free slot of the pool, Large into the highest. |
+| New spokes | First free slot that fits, so the hole left by a removed spoke is reused. |
+| Existing VNets | Lock the spoke and type its real range, or add it through the list import with the range on the line. The prefix decides the size. |
+| Reference mode | A locked range must lie in the pool for its size (Section 4.1): Medium/Large in `10.4.0.0/15`, Small in `10.6.0.0/16` or `10.7.0.0/16`, so the pool summaries in routes and NSGs still cover it. |
+| Auto mode | Locked ranges anchor their environment's pool: the pool becomes the aligned block around them and no longer follows the hub or its neighbours. Spokes that do not fit around the locked ranges get a further pool for that environment. A locked range may not overlap the hub block. |
+| Unusable lock | Wrong prefix for the size, misaligned, outside the supernet or its pool, or overlapping another locked range: an error on that spoke, which stays unallocated until the range is corrected or the lock is removed. The tool never repairs a lock by moving it, and reports cannot be exported while the error exists. |
+| Fragmentation | Locked Mediums can leave free space that no longer holds a whole Large. The spoke that cannot be placed gets its own error naming the pool. |
+
+**Operating rule**: lock a spoke at the moment its range is reserved in IPAM (Section 4.4), and unlock it only when the landing zone is decommissioned and the reservation released. The lock and its range are stored in the design file (`locked` and `cidr` on the spoke, file schema 3); files saved by earlier versions load unchanged, with every spoke unlocked.
+
 ### 22.2 Naming convention ([CAF abbreviations](https://learn.microsoft.com/azure/cloud-adoption-framework/ready/azure-best-practices/resource-abbreviations))
 
 | Resource | Pattern | Example |
@@ -1102,6 +1119,7 @@ All selectable values live in `js/config.js` (`AZIP_CONFIG`): Azure regions, env
 2. On-prem present but no gateway selected ⇒ prefixes are planned but flagged unreachable; **no connectivity line** is drawn.
 3. ER + VPN together ⇒ ER is the primary (solid), VPN the backup (dashed), matching Section 1.1's "VPN is backup only".
 4. **Region-2 reservation** (`10.8.0.0/13` in the reference plan): an equal-sized block kept unallocated so a second region can deploy the identical template later without renumbering, purely an IP-plan reservation, nothing is created in Azure (CAF: plan per region, non-overlapping).
+5. **Locked spokes** keep their stored range through every rebuild; unlocked spokes are re-packed around them, and an unusable lock is an error, never a silent move (Section 22.1.1).
 
 ---
 

@@ -24,8 +24,10 @@
    Tier deployment: { kind:"vm", count:1..8 } or { kind:"vmss",
    min, max }, VMSS is always behind the ILB (dynamic NIC IPs).
 
-   Spokes: free-form list [{ name, env, size }], size S=/24,
-   M=/22, L=/20. Reference mode allocates by SIZE into the doc's
+   Spokes: free-form list [{ name, env, size, locked?, cidr? }], size
+   S=/24, M=/22, L=/20. A LOCKED spoke keeps the range in `cidr` no
+   matter what else changes; unlocked spokes are packed around the
+   locked ones on every build. Reference mode allocates by SIZE into the doc's
    pools (M/L → 10.4.0.0/15 two-pointer, S → 10.6/16 then 10.7/16);
    auto mode creates one right-sized pool per environment.
    ═══════════════════════════════════════════════════════════════ */
@@ -118,6 +120,8 @@
         label: String(s.name).trim(),
         env: String(s.env || "prod").trim() || "prod",
         size: SIZE[s.size] ? s.size : "M",
+        locked: !!s.locked,
+        cidrIn: s.locked ? String(s.cidr || "").trim() : "",
       }));
   }
 
@@ -700,7 +704,7 @@
     let spokeAreaEnd = hubEnd;
 
     function poolObj(key, name, base, prefix, note) {
-      return { key, name, base, prefix, cidr: C.cidr(base, prefix), size: C.sizeOf(prefix), note: note || "", allocs: [], used: 0 };
+      return { key, name, base, prefix, cidr: C.cidr(base, prefix), size: C.sizeOf(prefix), note: note || "", allocs: [], used: 0, occ: [], hints: {} };
     }
     function pushAlloc(pool, s, base, prefix) {
       pool.allocs.push({
@@ -708,9 +712,76 @@
         name: s.vnetName, nameBase: s.nameBase, rtName: s.rtName,
         cidr: C.cidr(base, prefix), base, prefix,
         size: SIZE[s.size].label, template: SIZE[s.size].template,
+        locked: !!s.pin,
       });
       pool.used += C.sizeOf(prefix);
     }
+    const overlapIv = (a, b) => a.base < b.end && b.base < a.end;
+    const occupy = (pool, base, prefix) => pool.occ.push({ base, end: base + C.sizeOf(prefix) });
+    /** lowest (or, fromTop, highest) free aligned slot of `prefix` in the pool that is clear
+        of everything already placed there. A per-size hint keeps repeated calls linear:
+        first-fit never frees a slot, so nothing before the hint can become free again. */
+    function freeSlot(pool, prefix, fromTop) {
+      const size = C.sizeOf(prefix);
+      const lo = pool.base, hi = pool.base + pool.size;
+      const key = prefix + (fromTop ? "t" : "b");
+      let b = pool.hints[key];
+      if (b === undefined) b = fromTop ? Math.floor((hi - size) / size) * size : C.alignUp(lo, prefix);
+      for (;;) {
+        if (fromTop ? b < lo : b + size > hi) { pool.hints[key] = b; return null; }
+        const cand = { base: b, end: b + size };
+        const hit = pool.occ.find(o => overlapIv(o, cand));
+        if (!hit) { pool.hints[key] = b; return b; }
+        b = fromTop ? Math.floor((hit.base - size) / size) * size : C.alignUp(hit.end, prefix);
+      }
+    }
+
+    /* ── locked spokes ──────────────────────────────────────────
+       A locked spoke is a reservation: its range is taken exactly as
+       stored and is never moved. An unusable lock is an ERROR on that
+       spoke (it stays unallocated until fixed or unlocked), the engine
+       never "repairs" a lock by quietly renumbering a deployed VNet.   */
+    const lockErr = (s, title, text) => {
+      err(title, `${text} Fix the range or unlock the spoke.`, `spoke:${s.id}`);
+      s.badPin = true; s.pin = null;
+    };
+    const refPools = mode === "reference" ? {
+      ml: { base: regionBase + 4 * 65536, prefix: 15 },
+      s1: { base: regionBase + 6 * 65536, prefix: 16 },
+      s2: { base: regionBase + 7 * 65536, prefix: 16 },
+    } : null;
+    const refHomeKey = (p) => {
+      const inside = (k) => C.contains(refPools[k].base, refPools[k].prefix, p.base, p.prefix);
+      if (p.prefix === 24) return inside("s1") ? "s1" : inside("s2") ? "s2" : null;
+      return (p.prefix === 22 || p.prefix === 20) && inside("ml") ? "ml" : null;
+    };
+    const pinned = [];
+    spokesIn.forEach(s => {
+      if (!s.locked) return;
+      const want = SIZE[s.size].prefix;
+      const p = C.parseCidr(s.cidrIn);
+      if (!p.ok) { lockErr(s, `Locked range of ${s.vnetName} is invalid`, `"${s.cidrIn}" is not a usable range (${p.error}).`); return; }
+      if (!p.exact) { lockErr(s, `Locked range of ${s.vnetName} is not aligned`, `${s.cidrIn} is not on a /${p.prefix} boundary, that block starts at ${p.normalized}.`); return; }
+      if (p.prefix !== want) { lockErr(s, `Locked range of ${s.vnetName} does not match its size`, `${p.normalized} is a /${p.prefix} but ${SIZE[s.size].label} needs a /${want}.`); return; }
+      if (!C.contains(master.base, master.prefix, p.base, p.prefix)) { lockErr(s, `Locked range of ${s.vnetName} is outside the supernet`, `${p.normalized} is not inside ${master.normalized}.`); return; }
+      if (refPools) {
+        s.homeKey = refHomeKey(p);
+        if (!s.homeKey) {
+          const where = p.prefix === 24 ? `${C.cidr(refPools.s1.base, 16)} or ${C.cidr(refPools.s2.base, 16)}` : C.cidr(refPools.ml.base, 15);
+          lockErr(s, `Locked range of ${s.vnetName} is outside its pool`,
+            `${p.normalized} is not inside ${where}, where the reference layout keeps ${SIZE[s.size].label} spokes (Section 4.1).`);
+          return;
+        }
+      } else if (hubEnd > regionBase && p.base < hubEnd && regionBase < p.base + p.size) {
+        lockErr(s, `Locked range of ${s.vnetName} is inside the hub block`,
+          `${p.normalized} intersects ${C.intToIp(regionBase)} – ${C.intToIp(hubEnd - 1)}, the space the hub VNet occupies.`);
+        return;
+      }
+      const clash = pinned.find(o => C.overlaps(o.pin.base, o.pin.prefix, p.base, p.prefix));
+      if (clash) { lockErr(s, `Locked range of ${s.vnetName} overlaps ${clash.vnetName}`, `${p.normalized} and ${C.cidr(clash.pin.base, clash.pin.prefix)} intersect.`); return; }
+      s.pin = { base: p.base, prefix: p.prefix, end: p.base + p.size };
+      pinned.push(s);
+    });
 
     let growth = null;
 
@@ -728,64 +799,171 @@
         err("Custom spoke sizes need Auto mode",
           `${custom.map(s => s.vnetName).join(", ")}: the v${V.ipPlan} reference pools only hold /24, /22 and /20 slots. Switch the layout mode to Auto right-size for custom prefixes.`);
       }
-      const mediums = spokesIn.filter(s => SIZE[s.size].prefix === 22);
-      const larges = spokesIn.filter(s => SIZE[s.size].prefix === 20);
-      const smalls = spokesIn.filter(s => SIZE[s.size].prefix === 24);
+
+      /* locked ranges were already checked to sit in the pool the reference layout uses
+         for their size (otherwise the pool summaries in routes and NSGs would miss them) */
+      const refPoolObj = { ml: poolML, s1: poolS1, s2: poolS2 };
+      pinned.forEach(s => {
+        s.home = refPoolObj[s.homeKey];
+        occupy(s.home, s.pin.base, s.pin.prefix);
+      });
+
+      const live = spokesIn.filter(s => !s.badPin);
+      const mediums = live.filter(s => SIZE[s.size].prefix === 22);
+      const larges = live.filter(s => SIZE[s.size].prefix === 20);
+      const smalls = live.filter(s => SIZE[s.size].prefix === 24);
 
       poolML.maxM = poolML.size / 1024; poolML.maxL = poolML.size / 4096;
       const needML = mediums.length * 1024 + larges.length * 4096;
-      if (needML > poolML.size) {
+      const mlFull = needML > poolML.size;
+      if (mlFull) {
         err("Medium/Large pool exhausted",
           `${mediums.length}× /22 + ${larges.length}× /20 needs ${C.fmt(needML)} addresses but ${poolML.cidr} holds ${C.fmt(poolML.size)}. Reduce sizes/counts or switch to Auto mode.`);
       }
-      let mBase = poolML.base;
-      mediums.forEach(s => { if (mBase + 1024 <= poolML.base + poolML.size) { pushAlloc(poolML, s, mBase, 22); mBase += 1024; } });
-      let lTop = poolML.base + poolML.size;
-      larges.forEach(s => { const b = lTop - 4096; if (b >= mBase) { pushAlloc(poolML, s, b, 20); lTop = b; } });
+      /* Medium bottom-up, Large top-down, each into the first free slot around the locked ones */
+      const placeML = (s, prefix, fromTop) => {
+        if (s.pin) { pushAlloc(poolML, s, s.pin.base, prefix); return; }
+        const b = freeSlot(poolML, prefix, fromTop);
+        if (b === null) {
+          if (!mlFull) err(`No free /${prefix} slot for ${s.vnetName}`,
+            `${poolML.cidr} still has free addresses, but locked spokes split them into pieces smaller than a /${prefix}. Unlock a neighbouring spoke or choose a smaller size.`, `spoke:${s.id}`);
+          return;
+        }
+        pushAlloc(poolML, s, b, prefix); occupy(poolML, b, prefix);
+      };
+      mediums.forEach(s => placeML(s, 22, false));
+      larges.forEach(s => placeML(s, 20, true));
 
       poolS1.maxS = 256; poolS2.maxS = 256;
       if (smalls.length > 512) err("Small pools exhausted", `${smalls.length}× /24 exceeds the 512 slots of ${poolS1.cidr} + ${poolS2.cidr}.`);
-      smalls.forEach((s, i) => {
-        if (i < 256) pushAlloc(poolS1, s, poolS1.base + i * 256, 24);
-        else if (i < 512) pushAlloc(poolS2, s, poolS2.base + (i - 256) * 256, 24);
+      smalls.forEach(s => {
+        if (s.pin) { pushAlloc(s.home, s, s.pin.base, 24); return; }
+        let pool = poolS1, b = freeSlot(poolS1, 24, false);
+        if (b === null) { pool = poolS2; b = freeSlot(poolS2, 24, false); }
+        if (b === null) return;                       // reported by "Small pools exhausted"
+        pushAlloc(pool, s, b, 24); occupy(pool, b, 24);
       });
 
       pools.push(poolML, poolS1, poolS2);
     } else {
-      /* auto: one right-sized pool per environment (insertion order) */
+      /* auto: one right-sized pool per environment (insertion order).
+         Locked spokes ANCHOR their environment: the pool is the aligned block
+         around them instead of the next free block, so nothing locked moves when
+         the hub or another environment grows. Whatever no longer fits around the
+         locked ranges goes to an extra pool for that environment.               */
       const f = state.azure.headroom ? 2 : 1;
-      let cursor = hubEnd;
+      const taken = hubEnd > regionBase ? [{ base: regionBase, end: hubEnd }] : [];   // hub + every pool block
       const envOrder = [];
       const byEnv = {};
       spokesIn.forEach(s => {
+        if (s.badPin) return;
         const e = slug(s.env, "prod");
         if (!byEnv[e]) { byEnv[e] = []; envOrder.push(e); }
         byEnv[e].push(s);
       });
-      envOrder.forEach(e => {
+      const envs = envOrder.map(e => {
         const list = byEnv[e];
         const need = list.reduce((a, s) => a + SIZE[s.size].bytes, 0);
         const slotMax = Math.max(...list.map(s => SIZE[s.size].bytes));
-        const sizeP = Math.max(nextPow2(need * f), slotMax);
+        return { e, list, sizeP: Math.max(nextPow2(need * f), slotMax),
+                 pins: list.filter(s => s.pin).sort((a, b) => a.pin.base - b.pin.base), blocks: [] };
+      });
+      const allPins = envs.flatMap(x => x.pins.map(s => ({ base: s.pin.base, end: s.pin.end, e: x.e })));
+
+      /* 1 · cluster each environment's locked ranges into aligned blocks. Neighbouring
+             ranges share a block when the block around both stays clear of the hub, of
+             other blocks and of every other environment's locked range.               */
+      envs.forEach(x => {
+        x.pins.forEach(s => {
+          const last = x.blocks[x.blocks.length - 1];
+          if (last) {
+            const c = C.coveringPrefix(last.lo, s.pin.end);
+            const cand = { base: c.base, end: c.base + C.sizeOf(c.prefix) };
+            const blocked = taken.some(o => overlapIv(o, cand)) || x.blocks.slice(0, -1).some(o => overlapIv(o, cand)) ||
+              allPins.some(p => p.e !== x.e && overlapIv(p, cand));
+            if (!blocked) { last.base = cand.base; last.end = cand.end; return; }
+          }
+          x.blocks.push({ lo: s.pin.base, base: s.pin.base, end: s.pin.end });
+        });
+      });
+      envs.forEach(x => taken.push(...x.blocks));
+      /* 2 · grow the largest block of each anchored environment toward the size the
+             environment needs, as far as its neighbours allow                        */
+      envs.forEach(x => {
+        if (!x.blocks.length) return;
+        const b0 = x.blocks.reduce((a, b) => (b.end - b.base > a.end - a.base ? b : a));
+        for (let size = Math.min(x.sizeP, master.size); size > b0.end - b0.base; size /= 2) {
+          const base = Math.floor(b0.lo / size) * size;
+          const cand = { base, end: base + size };
+          const blocked = taken.some(o => o !== b0 && overlapIv(o, cand)) || allPins.some(p => p.e !== x.e && overlapIv(p, cand));
+          if (!blocked) { b0.base = base; b0.end = base + size; break; }
+        }
+      });
+
+      /* 3 · floating pools take the next free aligned block after the hub */
+      let cursor = hubEnd;
+      const floatBlock = (sizeP) => {
         const pfx = C.prefixForSize(sizeP);
-        const base = C.alignUp(cursor, pfx);
-        const pool = poolObj(e, `Environment: ${e}`, base, pfx, `right-sized for ${list.length} spoke${list.length === 1 ? "" : "s"}${state.azure.headroom ? " · ≈2× headroom" : ""}`);
+        let base = C.alignUp(cursor, pfx);
+        for (let o = taken.find(t => overlapIv(t, { base, end: base + sizeP })); o; o = taken.find(t => overlapIv(t, { base, end: base + sizeP }))) {
+          base = C.alignUp(o.end, pfx);
+        }
+        const blk = { base, end: base + sizeP };
+        taken.push(blk);
         cursor = base + sizeP;
-        // big prefixes (≤ /20) top-down, the rest bottom-up by ascending prefix
-        let bBase = pool.base;
-        let bTop = pool.base + pool.size;
+        return blk;
+      };
+      const plural = (n) => `${n} spoke${n === 1 ? "" : "s"}`;
+      const headroomNote = state.azure.headroom ? " · ≈2× headroom" : "";
+      /* small blocks bottom-up (larger first), /20 and bigger top-down: the pre-lock order */
+      const fill = (list, envPools) => {
+        const left = [];
+        const put = (s, fromTop) => {
+          const pfx = SIZE[s.size].prefix;
+          if (s.pin) { pushAlloc(s.home, s, s.pin.base, pfx); return; }
+          for (const p of envPools) {
+            const b = freeSlot(p, pfx, fromTop);
+            if (b !== null) { pushAlloc(p, s, b, pfx); occupy(p, b, pfx); return; }
+          }
+          left.push(s);
+        };
         list.filter(s => SIZE[s.size].prefix > 20)
             .sort((a, b) => SIZE[a.size].prefix - SIZE[b.size].prefix)
-            .forEach(s => { const pfx = SIZE[s.size].prefix; bBase = C.alignUp(bBase, pfx); pushAlloc(pool, s, bBase, pfx); bBase += SIZE[s.size].bytes; });
-        list.filter(s => SIZE[s.size].prefix <= 20).forEach(s => {
-          const pfx = SIZE[s.size].prefix;
-          const b = C.alignUp(bTop - SIZE[s.size].bytes, pfx) === bTop - SIZE[s.size].bytes ? bTop - SIZE[s.size].bytes : Math.floor((bTop - SIZE[s.size].bytes) / SIZE[s.size].bytes) * SIZE[s.size].bytes;
-          if (b >= bBase) { pushAlloc(pool, s, b, pfx); bTop = b; }
-          else { err(`Pool "${e}" exhausted`, `${SIZE[s.size].label} spoke ${s.vnetName} does not fit, enable headroom or enlarge the supernet.`); }
-        });
-        pools.push(pool);
+            .forEach(s => put(s, false));
+        list.filter(s => SIZE[s.size].prefix <= 20).forEach(s => put(s, true));
+        return left;
+      };
+      const exhausted = (e, s) => err(`Pool "${e}" exhausted`, `${SIZE[s.size].label} spoke ${s.vnetName} does not fit, enable headroom or enlarge the supernet.`);
+
+      envs.forEach(x => {
+        let envPools;
+        if (x.blocks.length) {
+          envPools = x.blocks.map((b, i) => poolObj(i ? `${x.e}-${i + 1}` : x.e,
+            i ? `Environment: ${x.e} (${i + 1})` : `Environment: ${x.e}`,
+            b.base, C.prefixForSize(b.end - b.base), "anchored by locked spokes"));
+          x.pins.forEach(s => {
+            s.home = envPools.find(p => C.contains(p.base, p.prefix, s.pin.base, s.pin.prefix));
+            occupy(s.home, s.pin.base, s.pin.prefix);
+          });
+        } else {
+          const b = floatBlock(x.sizeP);
+          envPools = [poolObj(x.e, `Environment: ${x.e}`, b.base, C.prefixForSize(x.sizeP), `right-sized for ${plural(x.list.length)}${headroomNote}`)];
+        }
+        const left = fill(x.list, envPools);
+        if (left.length && !x.blocks.length) left.forEach(s => exhausted(x.e, s));
+        if (left.length && x.blocks.length) {
+          const need = left.reduce((a, s) => a + SIZE[s.size].bytes, 0);
+          const slotMax = Math.max(...left.map(s => SIZE[s.size].bytes));
+          const size2 = Math.max(nextPow2(need * f), slotMax);
+          const b = floatBlock(size2);
+          const more = poolObj(`${x.e}-${envPools.length + 1}`, `Environment: ${x.e} (${envPools.length + 1})`, b.base, C.prefixForSize(size2),
+            `${plural(left.length)} that did not fit around the locked ranges${headroomNote}`);
+          fill(left, [more]).forEach(s => exhausted(x.e, s));
+          envPools.push(more);
+        }
+        pools.push(...envPools);
       });
-      spokeAreaEnd = cursor;
+      spokeAreaEnd = Math.max(hubEnd, ...taken.map(o => o.end));
     }
     plan.pools = pools;
     plan.growth = growth;
@@ -1468,6 +1646,7 @@
       arch: tierLabel,
       hybrid: [conn.expressRoute && "ExpressRoute", conn.vpn && "VPN"].filter(Boolean).join(" + ") || "None",
       totalSpokes,
+      lockedSpokes: allAllocs.filter(a => a.locked).length,
       onpremCount: onprem.length,
       region,
       nsHop: plan.nsHop, ewHop: plan.ewHop, mode,

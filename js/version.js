@@ -22,8 +22,8 @@
   "use strict";
 
   var V = {
-    app:         "2.10.0",  // AzIP-Ranger tool / engine release (matches ?v= in index.html)
-    ipPlan:      "5.3",    // docs/azure-landing-zone-ip-plan*.md (reference, rationale, runbook)
+    app:         "2.11.0",  // AzIP-Ranger tool / engine release (matches ?v= in index.html)
+    ipPlan:      "5.4",    // docs/azure-landing-zone-ip-plan*.md (reference, rationale, runbook)
     designGuide: "1.3",    // docs/azure-landing-zone-network-design-guide.md
     repoUrl:     "https://github.com/sarmadjari/AzIP-Ranger",
     siteUrl:     "https://sarmadjari.github.io/AzIP-Ranger/",

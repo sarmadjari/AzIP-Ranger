@@ -349,17 +349,32 @@ input[type="number"] { font-variant-numeric: tabular-nums; }
 
 /* spoke rows: name · env · size · remove */
 .spoke-row {
-  display: grid; grid-template-columns: minmax(0,1fr) 86px 138px 28px;
-  gap: 4px 7px; align-items: center;
+  display: grid; grid-template-columns: minmax(0,1fr) 70px 128px 28px 28px;
+  gap: 4px 6px; align-items: center;
 }
+/* lock: freezes the spoke's address range */
+.spoke-row .lock-btn {
+  min-width: 28px; min-height: 28px; padding: 4px; justify-content: center;
+  color: var(--fg-subtle);
+}
+.spoke-row .lock-btn[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+.spoke-row.locked select:disabled { opacity: .65; cursor: not-allowed; }
+/* second line of a row: range · generated VNet name · state */
 .spoke-meta {
-  grid-column: 1 / -1; padding: 0 2px 3px;
+  grid-column: 1 / -1; padding: 0 2px 3px; min-width: 0;
+  display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap;
   font-size: 12px; color: var(--fg-muted);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.spoke-meta b { color: var(--fg); font-weight: 600; margin-right: 6px; }
-.spoke-meta.draft { font-style: italic; color: var(--fg-subtle); }
-.spoke-meta.err { color: var(--err); }
+.spoke-meta .meta-cidr { flex: none; color: var(--fg); font-weight: 600; }
+.spoke-meta .meta-name { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.spoke-meta .meta-msg { flex: 1 1 auto; min-width: 0; }
+.spoke-meta .meta-msg:empty, .spoke-meta .meta-name:empty, .spoke-meta .meta-cidr:empty { display: none; }
+.spoke-meta .pin-cidr { flex: none; width: 150px; padding: 3px 7px; font-size: 12px; font-weight: 600; }
+.spoke-meta.draft .meta-msg { font-style: italic; color: var(--fg-subtle); }
+.spoke-meta.err .meta-msg { flex-basis: 100%; color: var(--err); }
+.spoke-meta.moved .meta-msg { color: var(--warn); font-weight: 600; }
+.spoke-tools { display: flex; align-items: center; gap: 10px; min-height: 24px; }
+.spoke-tools:has(> [hidden]:only-child) { display: none; }
 .spoke-row input { padding: 6px 9px; font-size: 12.5px; }
 select {
   font: inherit; font-size: 12.5px; color: var(--fg);
@@ -830,7 +845,9 @@ details.block > summary .pill { flex: none; }
   .onprem-row input[data-f="name"] { grid-column: 1 / -1; }
 
   /* Spoke row: name full width, then env + size + delete */
-  .spoke-row { grid-template-columns: minmax(0,1fr) minmax(0,1.15fr) 40px; }
+  .spoke-row { grid-template-columns: minmax(0,1fr) minmax(0,1.15fr) 40px 40px; }
+  .spoke-row .lock-btn { min-height: 40px; }
+  .spoke-meta .pin-cidr { width: 180px; font-size: 16px; }
   .spoke-row input[data-f="name"] { grid-column: 1 / -1; }
 
   /* Roomier delete tap targets inside dynamic rows */
