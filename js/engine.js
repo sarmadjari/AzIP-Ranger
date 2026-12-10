@@ -810,16 +810,26 @@
          reply retraces the same hops; each hop's subnet route table passes workload-bound
          traffic to the next hop, and the last hop delivers over the peering.              */
       const inPath = internetTier ? groups.filter(g => g.inMember).sort((a, b) => a.inIdx - b.inIdx) : [];
+      const andList = (xs) => xs.length <= 2 ? xs.join(" and ") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`;
+      let inOrderErr = false;             // a refused order explains itself: no second finding about the same hop
       inPath.forEach((g, i) => {
         const next = inPath[i + 1];
         g.inNext = next ? { display: next.display, hop: next.hop } : null;
         if (g.role !== "both") return;
         if (key === "fw" && g.chainIdx !== nChain) {
+          const lastHop = chainedG[chainedG.length - 1];
+          inOrderErr = true;
           err(`${label} tier: ${g.display} cannot take inbound`,
-            `In the single tier only the last hop has a NIC in ${FW_EXT}, and every earlier hop's route table already steers workload-bound traffic along the inspection chain. Give both directions to the last hop, or use an inbound-only group.`);
+            `In the single tier only the last hop has a NIC in ${FW_EXT}, and every earlier hop's route table already steers workload-bound traffic along the inspection chain. Set the In position of ${g.display} to –. For inbound through this tier, put ${lastHop.display}, the last hop, on the inbound path as its last hop, or add a group that is on the inbound path only.`);
         } else if (next && (g.chainIdx === 1 || key === "fw")) {
+          /* the way out in the user's own terms: the In positions once this hop is the last inbound hop */
+          const fixed = [...inPath.filter(x => x !== g), g];
+          const moves = fixed.map((x, j) => ({ x, to: j + 1 })).filter(o => o.x.inIdx !== o.to).map(o => `${o.x.display} to In ${o.to}`);
+          inOrderErr = true;
           err(`${label} tier: ${g.display} cannot pass inbound traffic on`,
-            `${g.display} delivers ${key === "fw" ? "inspected traffic" : "outbound replies"} straight to the workloads, so its subnet cannot also carry a route that hands workload-bound traffic to ${next.display}. Make ${g.display} the last inbound hop, or take it off the inbound path.`);
+            `In positions count from the Internet, so this inbound path enters at ${inPath[0].display}${g === inPath[0] ? ", which" : ` and ${g.display}`} hands it to ${next.display}. ` +
+            `${g.display} is ${key === "fw" ? "the last hop of the tier: it delivers inspected traffic" : "the first outbound hop: it returns outbound replies"} straight to the workloads, and a subnet has one next hop per destination, so it cannot also send workload-bound traffic on to ${next.display}. It can only be the last inbound hop. ` +
+            `Set ${andList(moves)}. Or set the In position of ${g.display} to – to take it off the inbound path.`);
         }
       });
       let inboundPlan = null;
@@ -846,7 +856,7 @@
             "Every inbound hop adds latency, a load balancer, a subnet and a failure domain, exactly as on the outbound chain. Merge hops that run the same function, or put the web application firewall in the Online spoke instead of in this path (Section 19.3).",
             "security");
         }
-        if (first.role === "both" && !first.egress) {
+        if (first.role === "both" && !first.egress && !inOrderErr) {
           warn(`${label} tier: ${first.display} faces the Internet without being the last outbound hop`,
             `${first.display} receives inbound on its external NIC, yet outbound traffic must leave it through its internal NIC toward the next outbound hop. Configure it to answer inbound sessions on the interface they arrived on and to route its own Internet-bound traffic inside, or outbound traffic skips the hops after it (Section 19.4).`,
             "security");
