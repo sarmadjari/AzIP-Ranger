@@ -61,35 +61,54 @@
     return v || dflt;
   }
 
-  /** what an NVA group does: "chain" (a hop of the tier's chain), "inbound" (dedicated to
-      Internet inbound, behind a public load balancer) or "proxy" (addressed directly by
-      its clients, never by a route). East-West has no Internet side, so an inbound group
-      there is treated as a group outside the chain.                                     */
+  /** what an NVA group does:
+        "both"     a hop of the outbound chain AND of the inbound path (the load-balancer
+                   sandwich: public load balancer in front, internal one behind)
+        "chain"    a hop of the tier's chain only: outbound for North-South, inspection for East-West
+        "inbound"  a hop of the inbound path only
+        "proxy"    outside both, addressed directly by its clients, never by a route
+      East-West has no Internet side: "both" means "chain" there, and an inbound group is a
+      group outside the chain. Older designs carry only `standalone`.                      */
+  const ROLES = ["chain", "both", "inbound", "proxy"];
   function roleOf(cfg, key) {
-    const r = cfg && (cfg.role === "inbound" || cfg.role === "proxy" || cfg.role === "chain") ? cfg.role
-      : cfg && cfg.standalone ? "proxy" : "chain";
-    return r === "inbound" && key === "ew" ? "proxy" : r;
+    const r = cfg && ROLES.includes(cfg.role) ? cfg.role : cfg && cfg.standalone ? "proxy" : "chain";
+    if (key === "ew") return r === "both" ? "chain" : r === "inbound" ? "proxy" : r;
+    return r;
   }
+  const isOutRole = (r) => r === "chain" || r === "both";
+  const isInRole = (r) => r === "inbound" || r === "both";
 
-  /** names of a tier's groups, shared by the engine and the UI. An unnamed group is named
-      after its job: the first hop keeps the tier's own name, further hops are numbered in
-      chain order (hop 2, hop 3), so a name never depends on groups outside the chain.    */
+  /** names and positions of a tier's groups, shared by the engine and the UI. The list runs
+      from the workload side (first) to the Internet side (last). Outbound hops are numbered
+      down the list; the inbound path runs the other way, so inbound hop 1 is the inbound
+      group nearest the Internet. An unnamed group is named after its job (hop 2, inbound,
+      proxy), so a name never depends on groups that do something else.                   */
   function groupNames(key, label, groups) {
     const seen = {};
-    let chained = 0;
     const list = (groups || []).map(cfg => ({ cfg: cfg || {}, role: roleOf(cfg, key) }));
-    const nChain = list.filter(x => x.role === "chain").length;
+    const nChain = list.filter(x => isOutRole(x.role)).length;
+    const nIn = list.filter(x => isInRole(x.role)).length;
+    const nInOnly = list.filter(x => x.role === "inbound").length;
+    const typedOf = (cfg) => typeof cfg.name === "string" ? cfg.name.trim() : "";
+    /* unnamed inbound and proxy groups are numbered only when there are several of them */
+    const unnamed = (r) => list.filter(x => x.role === r && !typedOf(x.cfg)).length;
+    const nUnIn = unnamed("inbound"), nUnPx = unnamed("proxy");
+    let chained = 0, inSeen = 0, inOnly = 0, unIn = 0, unPx = 0;
     return list.map(({ cfg, role }) => {
-      const chainIdx = role === "chain" ? ++chained : null;
-      const dflt = role === "inbound" ? `${key}-inbound` : role === "proxy" ? `${key}-proxy`
+      const typed = typedOf(cfg);
+      const chainIdx = isOutRole(role) ? ++chained : null;
+      const inIdx = isInRole(role) ? nIn - (inSeen++) : null;
+      const inOnlyIdx = role === "inbound" ? ++inOnly : 0;
+      const io = role === "inbound" && !typed ? ++unIn : 0, px = role === "proxy" && !typed ? ++unPx : 0;
+      const dflt = role === "inbound" ? `${key}-inbound${io > 1 ? io : ""}` : role === "proxy" ? `${key}-proxy${px > 1 ? px : ""}`
         : chainIdx === 1 ? key : `${key}-hop${chainIdx}`;
       let group = slug(cfg.name, dflt);
       seen[group] = (seen[group] || 0) + 1;
       if (seen[group] > 1) group = `${group}${seen[group]}`;
-      const typed = typeof cfg.name === "string" ? cfg.name.trim() : "";
-      const display = typed || (role === "inbound" ? `${label} inbound` : role === "proxy" ? `${label} proxy`
+      const display = typed || (role === "inbound" ? `${label} inbound${nUnIn > 1 ? " " + io : ""}`
+        : role === "proxy" ? `${label} proxy${nUnPx > 1 ? " " + px : ""}`
         : nChain > 1 ? `${label} hop ${chainIdx}` : label);
-      return { group, display, role, chainIdx, nChain };
+      return { group, display, role, chainIdx, nChain, inIdx, nIn, inOnlyIdx, nInOnly };
     });
   }
 
@@ -119,9 +138,8 @@
     o.max = Math.max(o.min, clampI(o.max, 1, 50, 4));
     o.name = typeof o.name === "string" ? o.name.trim() : "";
     o.names = Array.isArray(o.names) ? o.names.slice(0, VM_MAX).map(n => String(n || "").trim()) : [];
-    o.role = o.role === "inbound" || o.role === "proxy" || o.role === "chain" ? o.role
-      : (o.standalone ? "proxy" : "chain");                   // older designs carry only `standalone`
-    o.standalone = o.role !== "chain";    // outside the chain: an explicit proxy or an inbound group
+    o.role = ROLES.includes(o.role) ? o.role : (o.standalone ? "proxy" : "chain");   // older designs carry only `standalone`
+    o.standalone = o.role === "inbound" || o.role === "proxy";    // not a hop of the tier's (outbound) chain
     return o;
   }
 
@@ -175,11 +193,11 @@
         azfwAdd: false,
         azfwTier: "ns",
         azfwPos: 1,
-        ns: { groups: [{ kind: "vm", count: 2, min: 2, max: 4, name: "", names: [] }] },
+        ns: { groups: [{ kind: "vm", count: 2, min: 2, max: 4, name: "", names: [], role: "both" }] },
         ew: { groups: [{ kind: "vm", count: 2, min: 2, max: 4, name: "", names: [] }] },
         azfwReserve: true,
         azfwMgmt: true,
-        nsInbound: false,        // publish Internet inbound through the North-South NVAs (public load balancer)
+        nvaMgmtSplit: false,     // a management subnet per tier instead of one for every NVA
       },
       /* platform landing zone (CAF): Connectivity is the hub and always planned. The other
          platform subscriptions get a VNet only when ticked. Identity and Management are on,
@@ -354,6 +372,12 @@
     const chainCfg = chain === "ew" ? ewCfg : nsCfg;
     const chainLast = chain ? chainCfg.groups.filter(g => !g.standalone).length + 1 : 0; // slots = chained groups + 1
     const chainPos = chain ? clampI(sec.azfwPos, 1, Math.max(chainLast, 1), 1) : 1;
+    /* a 6.2 design ticked "publish inbound" instead of giving a group that role: its
+       Internet-side hop then takes both directions (unless a firewall closes the chain) */
+    if (sec.nsInbound && !(chain && chain !== "ew" && chainPos === chainLast) && !nsCfg.groups.some(g => isInRole(g.role))) {
+      const outs = nsCfg.groups.filter(g => g.role === "chain");
+      if (outs.length) outs[outs.length - 1].role = "both";
+    }
 
     let tierLabel = {
       dual: "Dual-tier NVA (NS + EW)",
@@ -421,8 +445,12 @@
     add("nsint",   "conn", FW_INT,                           24, arch === "single" ? "NVA internal NICs (+ ILB VIP)" : "North-South NVA internal NICs", arch === "single" ? "RT-FW-Internal" : "RT-NS-Internal", arch === "single" ? "NSG-FW-Internal" : "NSG-NS-Internal", { active: wantNSNVA });
     add("ewext",   "conn", "Subnet-EW-External",             24, "East-West NVA external NICs", "RT-EW-External", "NSG-EW-External", { active: ewExtOn });
     add("ewint",   "conn", "Subnet-EW-Internal",             24, "East-West NVA internal NICs (+ ILB VIP)", "RT-EW-Internal", "NSG-EW-Internal", { active: wantEWNVA });
-    add("rsv",     "conn", "Subnet-Reserved-Hub",            24, "Reserved (future use)",       "-", "-", { active: false, refOnly: true });
-    add("nvam",    "conn", "Subnet-NVA-Management",          24, "NVA management interfaces",   "RT-NVA-Mgmt", "NSG-NVA-Mgmt", { active: isNVA });
+    /* one management subnet for every NVA, or one per tier. The East-West one takes the
+       reserved /24 next to it, so no other subnet moves.                                */
+    const mgmtSplit = wantEWNVA && !!sec.nvaMgmtSplit;
+    if (mgmtSplit) add("nvamew", "conn", "Subnet-NVA-Management-EW", 24, "East-West NVA management interfaces", "RT-NVA-Mgmt", "NSG-NVA-Mgmt", { active: true });
+    else add("rsv", "conn", "Subnet-Reserved-Hub",           24, "Reserved (future use)",       "-", "-", { active: false, refOnly: true });
+    add("nvam",    "conn", "Subnet-NVA-Management",          24, mgmtSplit ? "North-South NVA management interfaces" : "NVA management interfaces", "RT-NVA-Mgmt", "NSG-NVA-Mgmt", { active: isNVA });
 
     /* chain-segment subnets (appended AFTER the base anchors so
        every existing CIDR is preserved; they only exist when a tier
@@ -448,6 +476,16 @@
       add("nsintfwd", "conn", "Subnet-FW-Forward", 24,
         "Inspection chain, hop 1 forward NICs (steer inspected traffic to hop 2)",
         "RT-FW-Forward", "NSG-FW-Internal", { active: wantNSNVA });
+    }
+    /* inbound-only groups: once the inbound path has more than one hop each of them gets its
+       own /24, so its route table can pass workload-bound traffic to the next inbound hop.
+       Numbered along the inbound path, Internet side first.                              */
+    const nsInOnlyN = wantNSNVA && nsCfg.groups.filter(g => isInRole(g.role)).length >= 2
+      ? nsCfg.groups.filter(g => g.role === "inbound").length : 0;
+    for (let q = 1; q <= nsInOnlyN; q++) {
+      add(`nsin${q}`, "conn", `${NS_PFX}-Inbound-${q}`, 24,
+        `${arch === "single" ? "Inspection" : "North-South"} inbound-only group ${q}, internal NICs`,
+        `RT-${NS_PFX.replace("Subnet-", "")}-Inbound-${q}`, nsIntNsg, { active: wantNSNVA });
     }
 
     addP("dc", "identity", "Subnet-DomainControllers", 26, "AD Domain Controllers", "NSG-SharedServices", svc.dc);
@@ -626,7 +664,10 @@
       /* an Azure Firewall in the last chain slot is the egress element: then no NVA group is */
       const fwLast = !!chain && chain === key && chainPos === chainLast;
       const named = groupNames(key, label, tierCfg.groups);
-      const nChain = named.filter(n => n.role === "chain").length;
+      const nChain = named.filter(n => isOutRole(n.role)).length;
+      const nIn = named.filter(n => isInRole(n.role)).length;
+      const nInOnly = named.filter(n => n.role === "inbound").length;
+      const inOwnSubnet = nIn >= 2;       // then every inbound-only group has a /24 of its own
       /* per-subnet address law (see IP Plan): statics .4–.99 (96 max),
          VIP .100 (+ ladder .101+ for proxy groups in the base subnet),
          VMSS NICs dynamic from the remainder                          */
@@ -638,32 +679,40 @@
       tierCfg.groups.forEach((cfg, gi) => {
         const vmss = cfg.kind === "vmss";
         const ha = vmss || cfg.count >= 2;
-        const { group, display, role, chainIdx } = named[gi];
-        const inbound = role === "inbound";
+        const { group, display, role, chainIdx, inIdx, inOnlyIdx } = named[gi];
+        const inOnly = role === "inbound";
+        const inMember = isInRole(role);
+        /* an inbound-only group's own subnet, numbered along the inbound path (Internet side first) */
+        const q = inOnly && inOwnSubnet ? nInOnly - inOnlyIdx + 1 : 0;
 
-        /* subnet assignment: hop 1, proxy and inbound groups → base internal
-           subnet; hop i ≥ 2 → its own Subnet-*-Internal-i                     */
-        const ownKey = chainIdx && chainIdx >= 2 ? `${intKey}${chainIdx}` : intKey;
+        /* subnet assignment: hop 1, proxy groups and a lone inbound group → base internal
+           subnet; hop i ≥ 2 → Subnet-*-Internal-i; inbound-only group of a longer path →
+           Subnet-*-Inbound-q                                                           */
+        const ownKey = q ? `nsin${q}` : chainIdx && chainIdx >= 2 ? `${intKey}${chainIdx}` : intKey;
         const own = S[ownKey] || internal;
-        const ownName = chainIdx && chainIdx >= 2
-          ? (key === "ew" ? `Subnet-EW-Internal-${chainIdx}` : `${NS_PFX}-Internal-${chainIdx}`)
+        const ownName = q ? `${NS_PFX}-Inbound-${q}`
+          : chainIdx && chainIdx >= 2 ? (key === "ew" ? `Subnet-EW-Internal-${chainIdx}` : `${NS_PFX}-Internal-${chainIdx}`)
           : intName;
         /* hop 1 of a chained EW/single tier forwards from the dedicated
            forward subnet (its ext NIC moves there)                       */
         const fwdKey = `${intKey}fwd`;
         const usesFwd = chainIdx === 1 && (key === "ew" || key === "fw") && S[fwdKey];
         /* Internet-facing tiers: only a group that talks to the Internet gets a NIC in the
-           external subnet, that is the last hop (egress), an inbound group and a proxy.
-           Earlier hops forward from their internal NIC through their own subnet's route
-           table, so they are single-arm and cannot bypass the hops after them.          */
+           external subnet: the last outbound hop (egress), inbound hop 1 (behind the public
+           load balancer) and a proxy. Every other hop forwards from its internal NIC through
+           its own subnet's route table, so it cannot bypass the hops after it.            */
         const egress = internetTier && chainIdx !== null && chainIdx === nChain && !fwLast;
-        const wantsExt = !internetTier || inbound || role === "proxy" || egress || !!usesFwd;
+        const faces = inMember && inIdx === 1;            // where Internet inbound enters
+        const wantsExt = !internetTier || faces || role === "proxy" || egress || !!usesFwd;
         const extSub = !wantsExt ? null : usesFwd ? S[fwdKey] : ext;
         const extSubName = usesFwd ? (key === "ew" ? "Subnet-EW-Forward" : "Subnet-FW-Forward")
           : (key === "ew" ? "Subnet-EW-External" : FW_EXT);
 
-        /* hop 1 always owns .100 of the base subnet, wherever it stands in the list */
-        const vipOff = inbound ? null : chainIdx === 1 ? 100 : own === internal ? 101 + (ladder++) : 100;
+        /* an internal load balancer wherever a route points: every outbound hop, every proxy,
+           and an inbound hop after the first. Inbound hop 1 sits behind the public one.
+           Hop 1 always owns .100 of the base subnet, wherever it stands in the list.       */
+        const needsIlb = !inOnly || inIdx >= 2;
+        const vipOff = !needsIlb ? null : (chainIdx === 1 || q) ? 100 : own === internal ? 101 + (ladder++) : 100;
         if (vipOff !== null && vipOff > 254) {
           err(`${label} tier VIP ladder exhausted`,
             `Group ${gi + 1} ("${display}") would need VIP .${vipOff} in ${intName}; the base subnet ladder holds at most 154 proxy groups beside hop 1 (.101–.254). Remove proxy groups (Section 19.2).`);
@@ -681,7 +730,7 @@
         const tail = group.indexOf(key + "-") === 0 ? group.slice(key.length + 1) : group;
         const ilbName = chainIdx === 1 ? ilbDocName
           : `ILB-${key.toUpperCase()}-${tail.split("-").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join("-")}`;
-        const hop = inbound ? { ip: null, label: plbName, kind: "plb" }
+        const hop = !needsIlb ? { ip: null, label: plbName, kind: "plb" }
           : ha ? { ip: vip, label: ilbName, kind: "ilb" }
           : { ip: C.intToIp(own.base + nOff), label: `${display} NVA NIC`, kind: "nic" };
         const instances = [];
@@ -701,57 +750,83 @@
         }
         groups.push({ name: group, display, cfg, vmss, ha, count: vmss ? null : cfg.count,
                       scale: vmss ? { min: cfg.min, max: cfg.max } : null,
-                      role, inbound, egress, standalone: role !== "chain", chainIdx,
-                      vip, hop, ilbName: ha && !inbound ? ilbName : null, plbName: inbound ? plbName : null,
+                      role, inbound: inOnly, inMember, inIdx: inMember ? inIdx : null, egress, faces,
+                      standalone: role === "inbound" || role === "proxy", chainIdx,
+                      vip, hop, ilbName: ha && needsIlb ? ilbName : null, plbName: faces ? plbName : null,
                       vmssName: `vmss-${group}`, instances,
                       intKey: ownKey, intSubnet: own.cidr, intName: ownName,
                       extSubnet: extSub ? extSub.cidr : null, extName: extSub ? extSubName : null });
-        if (ha && !inbound) ilbs.push({
+        if (ha && needsIlb) ilbs.push({
           name: ilbName, vip, subnet: ownName,
           pool: vmss ? `vmss-${group} (Flex), autoscale ${cfg.min}–${cfg.max} instances, dynamic NIC IPs` : instances.map(x => x.int).join(", "),
           purpose: role === "proxy" ? `${label} group outside the chain, addressed directly by its clients (e.g., explicit proxy)`
+            : inOnly ? `${label} inbound hop ${inIdx}, reached only through the previous inbound hop's route table`
             : chainIdx === 1 ? purpose : `${label} hop ${chainIdx}, reached only through the previous hop's route table`,
         });
       });
-      const chainedG = groups.filter(g => g.role === "chain");
+      const chainedG = groups.filter(g => g.chainIdx !== null);
       if (!chainedG.length && groups.length) {
         err(`${label} tier has no chained group`,
           `None of the ${groups.length} groups is in the chain; at least one must be, to receive routed traffic (0.0.0.0/0 / east-west). Inbound and proxy groups are reached directly, never through a route table.`);
       }
-      const g0 = chainedG[0] || groups.find(g => !g.inbound) || groups[0];
+      const g0 = chainedG[0] || groups.find(g => g.hop.ip) || groups[0];
 
-      /* Internet inbound through this tier: a public load balancer in front of the group
-         that receives it. A dedicated inbound group when there is one, else the hop that
-         already faces the Internet. An internal load balancer cannot terminate it.       */
-      const inboundG = groups.filter(g => g.inbound);
+      /* ── the inbound path: Internet → public load balancer → inbound hop 1 → … → workload.
+         It is a chain of its own. A group may serve both directions, and then the two paths
+         cross it in opposite order. Each hop source-NATs to the NIC it forwards from, so the
+         reply retraces the same hops; each hop's subnet route table passes workload-bound
+         traffic to the next hop, and the last hop delivers over the peering.              */
+      const inPath = internetTier ? groups.filter(g => g.inMember).sort((a, b) => a.inIdx - b.inIdx) : [];
+      inPath.forEach((g, i) => {
+        const next = inPath[i + 1];
+        g.inNext = next ? { display: next.display, hop: next.hop } : null;
+        if (g.role !== "both") return;
+        if (key === "fw" && g.chainIdx !== nChain) {
+          err(`${label} tier: ${g.display} cannot take inbound`,
+            `In the single tier only the last hop has a NIC in ${FW_EXT}, and every earlier hop's route table already steers workload-bound traffic along the inspection chain. Give both directions to the last hop, or use an inbound-only group.`);
+        } else if (next && (g.chainIdx === 1 || key === "fw")) {
+          err(`${label} tier: ${g.display} cannot pass inbound traffic on`,
+            `${g.display} delivers ${key === "fw" ? "inspected traffic" : "outbound replies"} straight to the workloads, so its subnet cannot also carry a route that hands workload-bound traffic to ${next.display}. Move ${next.display} below ${g.display} in the list, or make ${g.display} outbound only.`);
+        }
+      });
       let inboundPlan = null;
-      if (internetTier && (inboundG.length || sec.nsInbound)) {
-        const egressG = chainedG.find(g => g.egress) || null;
-        const targets = inboundG.length ? inboundG : egressG ? [egressG] : [];
-        if (targets.length) {
-          const names = targets.map(g => g.display).join(", ");
-          publicLbs.push({
-            name: plbName, frontend: "Public IP (Standard, zone-redundant)", subnet: FW_EXT,
-            pool: targets.map(g => g.vmss ? `${g.vmssName} (Flex), external NICs` : g.instances.map(x => x.ext).join(", ")).join("; "),
-            purpose: `Internet inbound to ${names}: one rule per published port (a public load balancer has no HA ports)`,
-          });
-          inboundPlan = { via: "nva", mode: inboundG.length ? "dedicated" : "shared", lb: plbName, groups: targets.map(g => g.display) };
-          info(`Inbound from the Internet, ${label} tier`,
-            `Path: Internet → ${plbName} (public IP, one rule per published port) → external NICs of ${names} → DNAT and SNAT to the internal NIC → workload. The SNAT brings the reply back to the same instance, which answers through the load balancer. ` +
-            (inboundG.length ? `${names} ${inboundG.length === 1 ? "is" : "are"} dedicated to inbound, so inbound load never competes with outbound or east-west traffic. `
-              : chainedG.length > 1 ? `Inbound crosses only ${names}, the Internet-side hop, not the whole outbound chain. ` : "") +
-            "Publish HTTP(S) applications through an Application Gateway (WAF) in an Online spoke instead; keep this path for what must terminate on the NVAs (Section 5).",
-            "security");
-        } else {
-          inboundPlan = { via: "azfw", mode: "azfw", lb: null, groups: ["Azure Firewall"] };
-          info(`Inbound from the Internet, ${label} tier`,
-            "The Azure Firewall is the Internet-side element of this chain, so inbound lands on its public IP through DNAT rules. No public load balancer is planned. Azure Firewall source-NATs what it DNATs, so replies return to it (Section 20).",
+      if (inPath.length) {
+        const first = inPath[0];
+        const names = inPath.map(g => g.display);
+        const shared = inPath.filter(g => g.role === "both").map(g => g.display);
+        publicLbs.push({
+          name: plbName, frontend: "Public IP (Standard, zone-redundant)", subnet: FW_EXT,
+          pool: first.vmss ? `${first.vmssName} (Flex), external NICs` : first.instances.map(x => x.ext).join(", "),
+          purpose: `Internet inbound to ${first.display}: one rule per published port (a public load balancer has no HA ports)`,
+        });
+        inboundPlan = { via: "nva", mode: !shared.length ? "dedicated" : shared.length === names.length ? "shared" : "mixed",
+                        lb: plbName, groups: names, shared };
+        info(`Inbound from the Internet, ${label} tier`,
+          `Path: Internet → ${plbName} (public IP, one rule per published port) → ${names.join(" → ")} → workload. ${first.display} applies DNAT, and every hop source-NATs to the NIC it forwards from, so the reply retraces the same hops and instances. ` +
+          (names.length > 1 ? "Each hop's own subnet route table hands workload-bound traffic to the next hop; the last one delivers over the peering. " : "") +
+          (!shared.length ? "No inbound hop is part of the outbound chain, so inbound load never competes with outbound or east-west traffic. "
+            : `${shared.join(", ")} ${shared.length === 1 ? "serves" : "serve"} both directions${chainedG.length > 1 || names.length > 1 ? ": the outbound chain and the inbound path cross " + (shared.length === 1 ? "it" : "them") + " in opposite order" : ", the load-balancer sandwich"}. `) +
+          "HTTP(S) applications are published through an Application Gateway (WAF) in an Online spoke; keep this path for what must terminate on the NVAs, or put the web application firewall first in it (Section 5).",
+          "security");
+        if (names.length > 3) {
+          warn(`${label} inbound path depth ${names.length} exceeds the accepted 2–3`,
+            "Every inbound hop adds latency, a load balancer, a subnet and a failure domain, exactly as on the outbound chain. Merge hops that run the same function, or put the web application firewall in the Online spoke instead of in this path (Section 19.3).",
             "security");
         }
+        if (first.role === "both" && !first.egress) {
+          warn(`${label} tier: ${first.display} faces the Internet without being the last outbound hop`,
+            `${first.display} receives inbound on its external NIC, yet outbound traffic must leave it through its internal NIC toward the next outbound hop. Configure it to answer inbound sessions on the interface they arrived on and to route its own Internet-bound traffic inside, or outbound traffic skips the hops after it (Section 19.4).`,
+            "security");
+        }
+      } else if (internetTier && fwLast) {
+        inboundPlan = { via: "azfw", mode: "azfw", lb: null, groups: ["Azure Firewall"], shared: [] };
+        info(`Inbound from the Internet, ${label} tier`,
+          "The Azure Firewall is the Internet-side element of this chain, so inbound lands on its public IP through DNAT rules. No public load balancer is planned. Azure Firewall source-NATs what it DNATs, so replies return to it (Section 20).",
+          "security");
       }
 
       const t = {
-        key, label, groups, chainLen: groups.length, nChain: chainedG.length,
+        key, label, groups, chainLen: groups.length, nChain: chainedG.length, nIn: inPath.length,
         hop: g0.hop, purpose, inbound: inboundPlan,
         extSubnet: ext ? ext.cidr : null, intSubnet: internal.cidr, intName,
         // tier-level mirrors of hop 1 (renderers + back-compat)
@@ -764,7 +839,7 @@
         const hops = chainedG.map(g => `${g.display} (${g.hop.ip} in ${g.intName})`).join(" → ");
         info(`${label} tier, chained NVA groups (UDR cascade)`,
           `${key === "ew" ? "Inspection order" : "Outbound order"}: ${hops} → ${key === "ew" ? "destination (VNet)" : key === "fw" ? "destination / Internet" : "Internet"}. Workload route tables target only hop 1 (${g0.hop.ip}); each hop's OWN subnet route table steers inspected traffic to the next hop at the Azure fabric layer (guest-OS next hops toward a same-subnet VIP are not honored by Azure, Section 19). Every group SNATs to its forwarding NIC so each segment stays flow-symmetric (Section 6.7).` +
-          (internetTier ? ` Only the Internet-side hop has a NIC in ${FW_EXT}.` : ""));
+          (internetTier ? ` Only the Internet-side hop${inPath.length && !inPath[0].egress ? " and inbound hop 1 have" : " has"} a NIC in ${FW_EXT}.` : ""));
       }
       const proxies = groups.filter(g => g.role === "proxy");
       if (proxies.length) {
@@ -786,12 +861,27 @@
     }
 
     if (S.nvam) {
-      let mi = 4;
-      tiers.forEach(t => t.instances.forEach(inst => { inst.mgmt = mi <= 254 ? C.intToIp(S.nvam.base + mi) : null; mi++; }));
-      if (mi - 4 > 251) {
-        err("Subnet-NVA-Management exhausted",
-          `${mi - 4} static management NICs exceed the 251 usable addresses of the /24 (Section 19.2). Convert groups to VMSS (dynamic mgmt NICs).`);
-      }
+      const cursor = {};
+      tiers.forEach(t => {
+        const own = t.key === "ew" && mgmtSplit && S.nvamew;        // the East-West tier's own management subnet
+        const sub = own ? S.nvamew : S.nvam;
+        t.mgmtName = own ? "Subnet-NVA-Management-EW" : "Subnet-NVA-Management";
+        t.mgmtSubnet = sub.cidr;
+        t.instances.forEach(inst => {
+          const mi = cursor[t.mgmtName] || 4;
+          inst.mgmt = mi <= 254 ? C.intToIp(sub.base + mi) : null;
+          cursor[t.mgmtName] = mi + 1;
+        });
+      });
+      Object.keys(cursor).forEach(name => {
+        if (cursor[name] - 4 > 251) err(`${name} exhausted`,
+          `${cursor[name] - 4} static management NICs exceed the 251 usable addresses of the /24 (Section 19.2). Convert groups to VMSS (dynamic mgmt NICs).`);
+      });
+    }
+    if (mgmtSplit) {
+      info("NVA management networks are separate per tier",
+        "North-South appliances are managed from Subnet-NVA-Management and East-West appliances from Subnet-NVA-Management-EW. No rule admits one subnet from the other, so a compromised management plane of one tier does not reach the other. Both use the same route table and the same NSG rules (Section 6.1.1).",
+        "security");
     }
 
     // workloads enter the chain at slot 1, the firewall only becomes the
@@ -816,7 +906,8 @@
     plan.ilbs = ilbs;
     plan.publicLbs = publicLbs;
     /* where Internet inbound enters the hub: null = not through the hub at all */
-    plan.inbound = (tiers.find(t => t.inbound) || {}).inbound || null;
+    plan.inbound = (tiers.find(t => t.inbound) || {}).inbound ||
+      (arch === "azfw" ? { via: "azfw", mode: "azfw", lb: null, groups: ["Azure Firewall"], shared: [] } : null);
     plan.nva = { tiers };
     plan.azfw = azfwDeployed && azfwHop ? {
       ip: azfwHop.ip,
@@ -1331,7 +1422,9 @@
        To-OnPremises to the East-West hop). Without this route the forward
        leg rides the intra-VNet system route while the reply is steered into
        the inspector, a one-sided flow a stateful firewall drops.          */
-    const nvaMgmtRoutes = (to) => (isNVA && S.nvam ? [route("To-NVA-Mgmt", S.nvam.cidr, va, to)] : []);
+    const mgmtNets = isNVA ? [S.nvam && { route: "To-NVA-Mgmt", cidr: S.nvam.cidr, name: "Subnet-NVA-Management" },
+                              mgmtSplit && S.nvamew && { route: "To-NVA-Mgmt-EW", cidr: S.nvamew.cidr, name: "Subnet-NVA-Management-EW" }].filter(Boolean) : [];
+    const nvaMgmtRoutes = (to) => mgmtNets.map(m => route(m.route, m.cidr, va, to));
 
     const onpremRoutes = (hop) => onprem.map((o, i) =>
       route(onprem.length > 1 ? `To-OnPremises-${i + 1}` : "To-OnPremises", o.cidr, va, `${hop.ip} (${hop.label})`));
@@ -1437,12 +1530,18 @@
           const nxt = nsElems[p + 1] || null;
           const isBase = g.chainIdx === 1;
           const rtName = isBase ? "RT-NS-Internal" : `RT-NS-Internal-${g.chainIdx}`;
+          /* a hop that also serves inbound passes workload-bound traffic to the next inbound hop.
+             Hop 1 never does: it returns outbound replies to the workloads directly.          */
+          const inFwd = !isBase && g.inNext ? perSpoke(`${g.inNext.hop.ip} (${g.inNext.hop.label})`) : [];
           rts.push({
             name: rtName, appliesTo: g.intName, bgp: "Disabled",
-            routes: nxt ? [route("To-NextChainHop", "0.0.0.0/0", va, `${nxt.hop.ip} (${nxt.hop.label})`)] : [],
-            note: nxt
+            routes: [...(nxt ? [route("To-NextChainHop", "0.0.0.0/0", va, `${nxt.hop.ip} (${nxt.hop.label})`)] : []), ...inFwd],
+            note: (nxt
               ? `Chain segment ${p + 1}: inspected internet-bound traffic continues to ${nxt.label} (fabric-routed per-subnet UDR, Section 19). Returns toward Azure clients use specific destinations and bypass this 0.0.0.0/0 via LPM.`
-              : "Last chain segment: internet-bound replies leave via the external NIC using system routing, no 0.0.0.0/0 here, and no To-Spokes route: deliveries toward spokes use the peering system routes directly; a route back into the East-West ILB would create one-sided flows that a stateful inspector drops (Section 7.3). Kept (empty) so BGP propagation stays disabled on the subnet.",
+              : inFwd.length ? "Last chain segment: internet-bound replies leave via the external NIC using system routing, no 0.0.0.0/0 here."
+              : "Last chain segment: internet-bound replies leave via the external NIC using system routing, no 0.0.0.0/0 here, and no To-Spokes route: deliveries toward spokes use the peering system routes directly; a route back into the East-West ILB would create one-sided flows that a stateful inspector drops (Section 7.3). Kept (empty) so BGP propagation stays disabled on the subnet.") +
+              (inFwd.length ? ` Inbound hop ${g.inIdx}: workload-bound traffic continues to ${g.inNext.display}, the next inbound hop, one exact route per VNet (Section 19.4).`
+                : g.inMember && !isBase ? ` Inbound hop ${g.inIdx}, the last: it delivers to the workload over the peering, so no workload route here.` : ""),
           });
         });
       }
@@ -1546,8 +1645,19 @@
                  "(Section 3.4)" });
       });
 
+      /* inbound-only groups with a subnet of their own (North-South and the single tier) */
+      if (nsTierObj) nsTierObj.groups.filter(g => g.inbound && /^nsin\d+$/.test(g.intKey)).forEach(g => {
+        rts.push({
+          name: g.intName.replace(/^Subnet-/, "RT-"), appliesTo: g.intName, bgp: "Disabled",
+          routes: g.inNext ? perSpoke(`${g.inNext.hop.ip} (${g.inNext.hop.label})`) : [],
+          note: g.inNext
+            ? `Inbound hop ${g.inIdx}: workload-bound traffic continues to ${g.inNext.display}, the next inbound hop, one exact route per VNet so each wins over its peering route. Replies return to this hop's own NIC address, which no route here covers (Section 19.4).`
+            : `Inbound hop ${g.inIdx}, the last: it delivers to the workload over the peering system routes, so there is no route here. Kept (empty) so BGP propagation stays disabled on the subnet (Section 19.4).`,
+        });
+      });
+
       if (isNVA) {
-        rts.push({ name: "RT-NVA-Mgmt", appliesTo: "Subnet-NVA-Management", bgp: "Disabled", routes: [
+        rts.push({ name: "RT-NVA-Mgmt", appliesTo: mgmtNets.map(m => m.name).join(", ") || "Subnet-NVA-Management", bgp: "Disabled", routes: [
           ...(mgmtOob ? [] : [route("To-Internet", "0.0.0.0/0", va, nsTo)]),
           ...onpremRoutes(lateralHop),
           ...perSpoke(ewTo),
@@ -1746,9 +1856,11 @@
       const r = [];
       if (bastionRule) r.push(bastionRule);
       const mgmtSrcs = [S.jump && svc.jump ? S.jump.cidr : null, onpremSrc].filter(Boolean).join(", ");
-      if (mgmtSrcs) r.push(rule(100, "AllowNVAMgmt", "Inbound", mgmtSrcs, S.nvam ? S.nvam.cidr : "Subnet-NVA-Management", "22,443", "TCP", "Allow"));
+      if (mgmtSrcs) r.push(rule(100, "AllowNVAMgmt", "Inbound", mgmtSrcs, mgmtNets.map(m => m.cidr).join(", ") || "Subnet-NVA-Management", "22,443", "TCP", "Allow"));
       r.push(ALLOW_LB, DENY_IN);
-      nsgs.push({ name: "NSG-NVA-Mgmt", appliesTo: "Subnet-NVA-Management", rules: r, note: "Vendor consoles only from jump servers / on-prem admin ranges. VMSS tiers attach this NSG via the scale-set NIC profile." });
+      nsgs.push({ name: "NSG-NVA-Mgmt", appliesTo: mgmtNets.map(m => m.name).join(", ") || "Subnet-NVA-Management", rules: r,
+        note: "Vendor consoles only from jump servers / on-prem admin ranges. VMSS tiers attach this NSG via the scale-set NIC profile." +
+              (mgmtNets.length > 1 ? " The two management subnets are not admitted to each other: the tiers' management planes stay apart." : "") });
     }
 
     /* what a spoke NIC sees as the source of inspected traffic.
@@ -1910,7 +2022,7 @@
           });
           return [...bySub.entries()].map(([subName, gs]) => {
             const statics = gs.reduce((a, g) => a + (g.vmss ? 0 : g.count), 0);
-            const vips = gs.filter(g => g.ha && !g.inbound).length;   // an inbound group sits behind the public load balancer: no VIP here
+            const vips = gs.filter(g => g.ha && g.vip).length;        // inbound hop 1 sits behind the public load balancer: no VIP here
             const dyn = gs.reduce((a, g) => a + (g.vmss ? g.scale.max : 0), 0);
             const need = statics + vips + dyn;
             const cap = C.usable(24);
@@ -1962,7 +2074,7 @@
       region,
       nsHop: plan.nsHop, ewHop: plan.ewHop, mode,
       platformVnets: platformVnets.length,
-      naming, hubTight, ewSingleArm: wantEWNVA && !ewExtOn, mgmtOob,
+      naming, hubTight, ewSingleArm: wantEWNVA && !ewExtOn, mgmtOob, mgmtSplit,
       inbound: plan.inbound,
     };
 

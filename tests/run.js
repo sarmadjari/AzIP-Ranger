@@ -1220,15 +1220,18 @@ section("Scenario 14, hops, inbound path and the Management VNet (IP Plan 6.2)")
   {
     const { p } = legacy();
     const ns = tierOf(p, "ns"), ew = tierOf(p, "ew");
-    ok(ns.groups.length === 1 && ns.groups[0].display === "North-South" && ns.groups[0].name === "ns" && ns.groups[0].role === "chain" && ns.groups[0].egress,
-       "one group per tier: it keeps the tier's name and is the egress hop");
+    ok(ns.groups.length === 1 && ns.groups[0].display === "North-South" && ns.groups[0].name === "ns" && ns.groups[0].role === "both" && ns.groups[0].egress && ns.groups[0].faces,
+       "one group per tier: it keeps the tier's name, egresses and receives inbound");
     ok(byId(p.ilbs, "ILB-NS-Outbound").vip === "10.0.3.100" && byId(p.ilbs, "ILB-EW-Inspection").vip === "10.0.5.100" && !p.ilbs.some(l => /EW-Outbound|FW-Outbound/.test(l.name)),
        "North-South stays ILB-NS-Outbound, East-West is ILB-EW-Inspection: no load balancer is called outbound unless it is");
     ok(ns.instances.map(i => i.ext + "/" + i.int).join() === "10.0.2.4/10.0.3.4,10.0.2.5/10.0.3.5" && ew.instances.map(i => i.int).join() === "10.0.5.4,10.0.5.5",
        "reference NIC addresses of the default design are unchanged");
     ok(legacy(st => { st.security.arch = "single"; }).p.ilbs.map(l => l.name).join() === "ILB-FW-Inspection", "single tier: ILB-FW-Inspection");
-    ok(p.publicLbs.length === 0 && p.inbound === null && p.summary.inbound === null, "no Internet inbound is planned through the hub by default");
-    const ext = byId(p.nsgs, "NSG-NS-External");
+    ok(p.publicLbs.length === 1 && p.inbound.mode === "shared" && p.inbound.groups.join() === "North-South" && p.summary.inbound === p.inbound,
+       "an NVA design plans both directions by default: the load-balancer sandwich");
+    const outOnly = legacy(st => { st.security.ns.groups[0].role = "chain"; }).p;
+    ok(outOnly.publicLbs.length === 0 && outOnly.inbound === null && outOnly.summary.inbound === null, "outbound only: no Internet inbound is planned through the hub");
+    const ext = byId(outOnly.nsgs, "NSG-NS-External");
     ok(ext.rules.length === 1 && ext.rules[0].name === "DenyAllInbound" && !ext.rules.some(r => r.src === "Internet"),
        "the Internet-facing NSG lets nothing in until a public load balancer is planned", ext.rules.map(r => r.name).join());
   }
@@ -1280,7 +1283,7 @@ section("Scenario 14, hops, inbound path and the Management VNet (IP Plan 6.2)")
   {
     const { p } = legacy(st => { st.security.ns = { groups: [{ kind: "vm", count: 2, standalone: true }, { kind: "vm", count: 2 }, { kind: "vm", count: 2, role: "proxy", name: "squid" }] }; });
     const ns = tierOf(p, "ns");
-    ok(ns.groups.map(g => g.role).join() === "proxy,chain,proxy" && ns.groups[0].standalone && ns.groups[0].display === "North-South proxy",
+    ok(ns.groups.map(g => g.role).join() === "proxy,chain,proxy" && ns.groups[0].standalone && ns.groups[0].display === "North-South proxy" && ns.groups[2].display === "squid",
        "an older design's standalone group is a proxy group");
     ok(ns.groups[1].vip === "10.0.3.100" && ns.groups[1].ilbName === "ILB-NS-Outbound" && ns.groups[0].vip === "10.0.3.101" && ns.groups[0].ilbName === "ILB-NS-Proxy" && ns.groups[2].vip === "10.0.3.102" && ns.groups[2].ilbName === "ILB-NS-Squid",
        "hop 1 owns .100 and the standard name wherever it stands in the list; proxies take .101 upward", ns.groups.map(g => g.ilbName + "@" + g.vip).join());
@@ -1299,7 +1302,7 @@ section("Scenario 14, hops, inbound path and the Management VNet (IP Plan 6.2)")
     ok(ext.rules.map(r => r.name).join() === "AllowHTTPS-Inbound,AllowHTTP-Inbound,AllowAzureLoadBalancer,DenyAllInbound" && /lbe-ns-inbound-westeurope/.test(ext.note),
        "the Internet-facing NSG opens only together with that load balancer");
     const f = p.msgs.find(m => /^Inbound from the Internet/.test(m.title));
-    ok(f && f.level === "info" && f.field === "security" && /DNAT and SNAT/.test(f.text) && /Application Gateway \(WAF\) in an Online spoke/.test(f.text),
+    ok(f && f.level === "info" && f.field === "security" && /applies DNAT, and every hop source-NATs/.test(f.text) && /Application Gateway \(WAF\) in an Online spoke/.test(f.text),
        "a finding walks the inbound path and points HTTP(S) to the Online spoke");
     /* both legs are direct, so SNAT alone keeps them on one instance */
     const a = p.pools.flatMap(x => x.allocs)[0];
@@ -1310,17 +1313,17 @@ section("Scenario 14, hops, inbound path and the Management VNet (IP Plan 6.2)")
     ok(lpm(nvaEff, wl).via === "peering" && lpm(spokeEff, nic).via === "peering",
        "inbound replay: the NVA reaches the workload directly and the reply returns directly to the same NIC", JSON.stringify([lpm(nvaEff, wl), lpm(spokeEff, nic)]));
     const md = X.buildMarkdown(p, s, "2026-12-10");
-    ok(/### Public Load Balancer/.test(md) && /\| Internet inbound \| through lbe-ns-inbound-westeurope to North-South \|/.test(md) && /\*\*North-South tier inbound\*\*/.test(md),
+    ok(/### Public Load Balancer/.test(md) && /\| Internet inbound \| through lbe-ns-inbound-westeurope: North-South \|/.test(md) && /\*\*North-South tier inbound\*\*/.test(md),
        "markdown report lists the public load balancer and the inbound path");
     const back = E6.buildPlan(Object.assign(E6.defaultState(), JSON.parse(X.designJson(s, "x")).state));
     ok(back.publicLbs.length === 1 && back.inbound.mode === "shared", "the inbound choice is part of the saved design");
   }
   {
-    /* a chain: inbound crosses the Internet-side hop only, and the finding says so */
+    /* a 6.2 design that ticked "publish inbound": its Internet-side hop takes both directions */
     const { p } = legacy(st => { three(st); st.security.nsInbound = true; });
-    ok(p.inbound.groups.join() === "North-South hop 3" && p.publicLbs[0].pool === "10.0.2.4, 10.0.2.5" &&
-       p.msgs.some(m => /^Inbound from the Internet/.test(m.title) && /crosses only North-South hop 3, the Internet-side hop, not the whole outbound chain/.test(m.text)),
-       "chain + shared inbound: only the Internet-side hop is in the inbound path, stated plainly");
+    ok(p.inbound.groups.join() === "North-South hop 3" && p.publicLbs[0].pool === "10.0.2.4, 10.0.2.5" && tierOf(p, "ns").groups.map(g => g.role).join() === "chain,chain,both" &&
+       p.msgs.some(m => /^Inbound from the Internet/.test(m.title) && /ELB-NS-Inbound \(public IP, one rule per published port\) → North-South hop 3 → workload/.test(m.text) && /North-South hop 3 serves both directions/.test(m.text)),
+       "a 6.2 design with inbound ticked: the Internet-side hop serves both directions, stated plainly");
   }
   {
     /* a dedicated inbound group */
@@ -1335,14 +1338,14 @@ section("Scenario 14, hops, inbound path and the Management VNet (IP Plan 6.2)")
        "the load balancer fronts the dedicated group, without the option being ticked");
     ok(p.ilbs.length === base.ilbs.length && JSON.stringify(p.routeTables) === JSON.stringify(base.routeTables),
        "an inbound group changes no route table: the outbound chain is exactly as before");
-    ok(p.msgs.some(m => /^Inbound from the Internet/.test(m.title) && /is dedicated to inbound/.test(m.text)) && !p.hasErrors, "the finding names the dedicated set");
+    ok(p.msgs.some(m => /^Inbound from the Internet/.test(m.title) && /No inbound hop is part of the outbound chain/.test(m.text)) && !p.hasErrors, "the finding says the inbound set is separate");
     ok(/\(inbound only\)\*\*: 2× active-active behind ELB-NS-Inbound \(public\)/.test(X.buildMarkdown(p, s, "2026-12-10")), "markdown inventory marks the inbound group");
     const vm = legacy(st => { st.security.ns = { groups: [{ kind: "vm", count: 2 }, { kind: "vmss", min: 2, max: 6, role: "inbound", name: "edge" }] }; }).p;
     ok(vm.publicLbs[0].pool === "vmss-edge (Flex), external NICs" && !vm.hasErrors, "a scale set as the inbound group: the pool is the scale set");
   }
   {
     /* Azure Firewall as the Internet-side element: inbound is its DNAT, no load balancer, no NVA NIC outside */
-    const { p } = legacy(st => { st.security.azfwAdd = true; st.security.azfwTier = "ns"; st.security.azfwPos = 2; st.security.nsInbound = true; });
+    const { p } = legacy(st => { st.security.ns.groups[0].role = "chain"; st.security.azfwAdd = true; st.security.azfwTier = "ns"; st.security.azfwPos = 2; st.security.nsInbound = true; });
     const ns = tierOf(p, "ns");
     ok(p.azfw.chainPos === 2 && p.publicLbs.length === 0 && p.inbound.via === "azfw" && p.inbound.lb === null && ns.instances.every(i => i.ext === null) && !ns.groups.some(g => g.egress),
        "firewall last in the chain: inbound lands on the firewall, no NVA has a NIC in the Internet-facing subnet");
@@ -1353,11 +1356,14 @@ section("Scenario 14, hops, inbound path and the Management VNet (IP Plan 6.2)")
     const single = legacy(st => { st.security.arch = "single"; st.security.nsInbound = true; }).p;
     ok(single.publicLbs.map(l => l.name).join() === "ELB-FW-Inbound" && byId(single.nsgs, "NSG-FW-External").rules.some(r => r.name === "AllowHTTPS-Inbound"), "single tier: ELB-FW-Inbound");
     const azfw = mk(st => { st.security.arch = "azfw"; st.security.nsInbound = true; }).p;
-    ok(azfw.publicLbs.length === 0 && azfw.inbound === null, "Azure Firewall architecture: the option plans nothing");
+    ok(azfw.publicLbs.length === 0 && azfw.inbound.via === "azfw" && azfw.inbound.lb === null, "Azure Firewall architecture: inbound is the firewall's own DNAT, no load balancer");
     const ewIn = legacy(st => { st.security.ew = { groups: [{ kind: "vm", count: 2 }, { kind: "vm", count: 2, role: "inbound" }] }; }).p;
-    ok(ewIn.publicLbs.length === 0 && tierOf(ewIn, "ew").groups[1].role === "proxy" && !ewIn.hasErrors, "East-West has no Internet side: an inbound group there is only a group outside the chain");
-    const none = mk().p, online = mk(st => { st.spokes[0].type = "online"; });
-    ok(/\| Internet inbound \| none planned \|/.test(X.buildMarkdown(none, mk().s, "2026-12-10")) &&
+    ok(!ewIn.publicLbs.some(l => /EW/.test(l.name)) && tierOf(ewIn, "ew").groups[1].role === "proxy" && tierOf(ewIn, "ew").groups.every(g => !g.inMember || g.role === "proxy") && !ewIn.hasErrors,
+       "East-West has no Internet side: an inbound group there is only a group outside the chain");
+    const outOnly = (st) => { st.security.ns.groups[0].role = "chain"; };
+    const none = mk(outOnly), online = mk(st => { outOnly(st); st.spokes[0].type = "online"; });
+    ok(/\| Internet inbound \| through the Azure Firewall public IP \(DNAT\) \|/.test(X.buildMarkdown(E6.buildPlan(E6.defaultState()), E6.defaultState(), "2026-12-10")), "markdown report, Azure Firewall: inbound through its public IP");
+    ok(/\| Internet inbound \| none planned \|/.test(X.buildMarkdown(none.p, none.s, "2026-12-10")) &&
        /\| Internet inbound \| only through the Application Gateway of each Online spoke \|/.test(X.buildMarkdown(online.p, online.s, "2026-12-10")),
        "markdown report states where inbound enters when the hub takes none");
     const all = JSON.stringify(Object.assign({}, mk(st => { three(st); st.security.nsInbound = true; }).p, { state: undefined }), (k, v) => (k === "id" || k === "cfg" ? undefined : v));
@@ -1405,6 +1411,133 @@ section("Scenario 14, hops, inbound path and the Management VNet (IP Plan 6.2)")
     ok(!auto.hasErrors && am.subnets.length === 4 && !am.subnets.some(x => x.reserved) && am.prefix === 23, "auto mode packs only the four live Management subnets", am.subnets.map(x => x.name).join());
     const off = mk(st => { st.platform.management = false; st.services.backup = true; }).p;
     ok(!off.platformVnets.some(v => v.key === "management") && !off.nsgs.some(n => (n.id || n.name) === "NSG-Management"), "Management VNet unticked: nothing of it is planned, backup included");
+  }
+}
+
+/* ════════ scenario 15: IP Plan 6.3 ═══════════════════════════════ */
+section("Scenario 15, the inbound path as a chain, management subnet per tier (IP Plan 6.3)");
+{
+  const mk = (mut) => { const s = E6.defaultState(); s.security.arch = "dual"; s.azure.naming = "legacy"; if (mut) mut(s); return { s, p: E6.buildPlan(s) }; };
+  const byId = (list, id) => (list || []).find(x => (x.id || x.name) === id);
+  const tierOf = (p, k) => p.nva.tiers.find(t => t.key === k);
+  const G = (name, role) => ({ kind: "vm", count: 2, name, role });
+  const errs = (p) => p.msgs.filter(m => m.level === "err").map(m => m.title);
+  /* effective routes of a hub subnet: the hub itself and the peered VNets are system routes */
+  const hubEff = (p, rtName) => [
+    ...p.hub.prefixes.map(h => ({ prefix: h, src: "SYS", via: "vnet" })),
+    ...p.platformVnets.map(v => ({ prefix: v.cidr, src: "SYS", via: "peering" })),
+    ...p.pools.flatMap(x => x.allocs).map(a => ({ prefix: a.cidr, src: "SYS", via: "peering" })),
+    { prefix: "0.0.0.0/0", src: "SYS", via: "internet" },
+    ...udrs(byId(p.routeTables, rtName)),
+  ];
+
+  /* ── in: A → B → C → D   out: E → B → F   (B serves both) ── */
+  {
+    const { p, s } = mk(st => { st.security.ns = { groups: [G("D", "inbound"), G("C", "inbound"), G("E", "chain"), G("B", "both"), G("F", "chain"), G("A", "inbound")] }; });
+    const ns = tierOf(p, "ns"), g = (n) => ns.groups.find(x => x.display === n);
+    ok(!p.hasErrors && !p.msgs.some(m => m.level === "warn" && /faces the Internet/.test(m.title)), "the two paths build without errors", errs(p).join("; "));
+    ok(["E", "B", "F"].map(n => g(n).chainIdx).join() === "1,2,3" && ["A", "B", "C", "D"].map(n => g(n).inIdx).join() === "1,2,3,4" && g("E").inIdx === null && g("A").chainIdx === null,
+       "outbound hops are numbered down the list, inbound hops up it: E-B-F and A-B-C-D");
+    ok(p.inbound.groups.join("→") === "A→B→C→D" && p.inbound.shared.join() === "B" && p.inbound.mode === "mixed" && ns.nIn === 4 && ns.nChain === 3,
+       "the plan states the inbound path and which hop is shared", JSON.stringify(p.inbound));
+    ok(p.publicLbs.length === 1 && p.publicLbs[0].pool === g("A").instances.map(i => i.ext).join(", ") && g("A").faces && g("A").hop.kind === "plb" && g("A").vip === null,
+       "the public load balancer fronts inbound hop 1 only, which has no internal one");
+    ok(ns.groups.filter(x => x.instances.some(i => i.ext)).map(x => x.display).sort().join() === "A,F" && g("F").egress && !g("B").extSubnet,
+       "only the egress hop and inbound hop 1 have a NIC in the Internet-facing subnet");
+    ok(g("B").intName === "Subnet-NS-Internal-2" && g("A").intName === "Subnet-NS-Inbound-1" && g("C").intName === "Subnet-NS-Inbound-2" && g("D").intName === "Subnet-NS-Inbound-3" &&
+       [g("B").intSubnet, g("F").intSubnet, g("A").intSubnet, g("C").intSubnet, g("D").intSubnet].join() === "10.0.8.0/24,10.0.9.0/24,10.0.10.0/24,10.0.11.0/24,10.0.12.0/24",
+       "inbound-only groups get their own /24 after the outbound hop subnets, numbered along the inbound path");
+    ok(g("B").ilbName === "ILB-NS-B" && g("C").ilbName === "ILB-NS-C" && g("C").vip === "10.0.11.100" && g("D").vip === "10.0.12.100" && g("A").ilbName === null && g("E").vip === "10.0.3.100",
+       "every hop a route points at has an internal load balancer at .100 of its subnet");
+
+    const wl = C.intToIp(p.pools.flatMap(x => x.allocs)[0].base + 4);
+    /* forward: each hop's own subnet hands workload-bound traffic to the next inbound hop */
+    ok(lpm(hubEff(p, "RT-NS-Inbound-1"), wl).via === g("B").vip && lpm(hubEff(p, "RT-NS-Internal-2"), wl).via === g("C").vip &&
+       lpm(hubEff(p, "RT-NS-Inbound-2"), wl).via === g("D").vip && lpm(hubEff(p, "RT-NS-Inbound-3"), wl).via === "peering",
+       "inbound replay: A → B → C → D → workload, the last hop over the peering",
+       ["RT-NS-Inbound-1", "RT-NS-Internal-2", "RT-NS-Inbound-2", "RT-NS-Inbound-3"].map(n => lpm(hubEff(p, n), wl).via).join());
+    /* return: every hop source-NATted, so each reply is addressed to the previous hop's own NIC */
+    const spokeEff = [...p.hub.prefixes.map(h => ({ prefix: h, src: "SYS", via: "peering" })), ...udrs(byId(p.routeTables, "RT-Spoke-Workloads"))];
+    ok(lpm(spokeEff, g("D").instances[0].int).via === "peering" && lpm(hubEff(p, "RT-NS-Inbound-3"), g("C").instances[0].int).via === "vnet" &&
+       lpm(hubEff(p, "RT-NS-Inbound-2"), g("B").instances[0].int).via === "vnet" && lpm(hubEff(p, "RT-NS-Internal-2"), g("A").instances[0].int).via === "vnet",
+       "return replay: workload → D → C → B → A, each leg straight to the NIC that sent it");
+    /* the outbound chain is untouched by the inbound routes that share B's table */
+    ok(lpm(hubEff(p, "RT-NS-Internal"), "8.8.8.8").via === g("B").vip && lpm(hubEff(p, "RT-NS-Internal-2"), "8.8.8.8").via === g("F").vip && lpm(hubEff(p, "RT-NS-Internal-3"), "8.8.8.8").via === "internet" &&
+       lpm(hubEff(p, "RT-NS-Internal"), wl).via === "peering",
+       "outbound replay: E → B → F → Internet, and E still answers the workloads directly");
+    ok(byId(p.routeTables, "RT-NS-Internal-2").routes.length === 1 + p.platformVnets.length + p.pools.flatMap(x => x.allocs).length && byId(p.routeTables, "RT-NS-Inbound-3").routes.length === 0,
+       "B's table carries its outbound default and one exact route per VNet; the last inbound hop's table is empty");
+    const f = p.msgs.find(m => /^Inbound from the Internet/.test(m.title));
+    ok(f && /→ A → B → C → D → workload/.test(f.text) && /B serves both directions: the outbound chain and the inbound path cross it in opposite order/.test(f.text) && f.field === "security",
+       "the finding walks the whole inbound path");
+    ok(byId(p.nsgs, "NSG-NS-Internal").rules.some(r => r.name === "AllowFromChainSegments") && ["Subnet-NS-Inbound-1", "Subnet-NS-Inbound-2", "Subnet-NS-Inbound-3"].every(n => p.hub.subnets.find(x => x.name === n).nsg === "NSG-NS-Internal"),
+       "the inbound subnets use the tier's internal NSG, which admits hop-to-hop traffic");
+    ok(JSON.stringify(E6.groupNames("ns", "North-South", s.security.ns.groups).map(n => [n.chainIdx, n.inIdx])) === JSON.stringify(ns.groups.map(x => [x.chainIdx, x.inIdx])),
+       "the UI numbers both paths with the engine's own rule");
+    const md = X.buildMarkdown(p, s, "2026-12-10");
+    ok(/\*\*North-South tier inbound\*\*: Internet → ELB-NS-Inbound → A → B → C → D → workload/.test(md) && /\| Internet inbound \| through ELB-NS-Inbound: A → B → C → D \|/.test(md),
+       "markdown report states the inbound path");
+    const back = E6.buildPlan(Object.assign(E6.defaultState(), JSON.parse(X.designJson(s, "x")).state));
+    ok(back.inbound.groups.join() === "A,B,C,D" && !back.hasErrors, "both paths are part of the saved design");
+    const caf = E6.buildPlan(Object.assign({}, s, { azure: Object.assign({}, s.azure, { naming: "caf" }) }));
+    const cafNs = caf.nva.tiers.find(t => t.key === "ns");
+    ok(cafNs.groups.find(x => x.display === "C").intName === "snet-ns-inbound-2" && byId(caf.routeTables, "RT-NS-Inbound-2").name === "rt-ns-inbound-2-westeurope" && byId(caf.ilbs, "ILB-NS-C").name === "lbi-ns-c-westeurope",
+       "CAF names cover the inbound subnets, route tables and load balancers");
+  }
+
+  /* ── what cannot be routed is refused, with the way out ── */
+  {
+    const bad = mk(st => { st.security.ns = { groups: [G("D", "inbound"), G("B", "both"), G("F", "chain")] }; }).p;
+    const e = bad.msgs.find(m => m.level === "err" && /B cannot pass inbound traffic on/.test(m.title));
+    ok(bad.hasErrors && e && e.field === "security" && /Move D below B in the list, or make B outbound only/.test(e.text),
+       "the first outbound hop cannot hand inbound traffic on: blocked, with the fix named", errs(bad).join("; "));
+    const fixed = mk(st => { st.security.ns = { groups: [G("B", "both"), G("D", "inbound"), G("F", "chain")] }; }).p;
+    const fns = tierOf(fixed, "ns"), fg = (n) => fns.groups.find(x => x.display === n);
+    ok(!fixed.hasErrors && fixed.inbound.groups.join("→") === "D→B" && fg("D").intName === "Subnet-NS-Inbound-1" &&
+       lpm(hubEff(fixed, "RT-NS-Inbound-1"), "10.4.0.4").via === "10.0.3.100" && lpm(hubEff(fixed, "RT-NS-Internal"), "10.4.0.4").via === "peering",
+       "moved below it, D is inbound hop 1 and B the last: D hands to B, B delivers", errs(fixed).join("; "));
+    const mid = mk(st => { st.security.ns = { groups: [G("E", "chain"), G("B", "both"), G("F", "chain")] }; }).p;
+    ok(!mid.hasErrors && mid.msgs.some(m => m.level === "warn" && /B faces the Internet without being the last outbound hop/.test(m.title) && m.field === "security") &&
+       tierOf(mid, "ns").groups.filter(x => x.extSubnet).map(x => x.display).join() === "B,F",
+       "a middle hop that receives inbound is allowed, with a warning about its return path");
+    const single = mk(st => { st.security.arch = "single"; st.security.ns = { groups: [G("X", "both"), G("Y", "chain")] }; }).p;
+    ok(single.hasErrors && errs(single).some(t => /X cannot take inbound/.test(t)), "single tier: only the last hop may take both directions", errs(single).join("; "));
+    const singleOk = mk(st => { st.security.arch = "single"; st.security.ns = { groups: [G("X", "chain"), G("Y", "both"), G("Z", "inbound")] }; }).p;
+    const st2 = tierOf(singleOk, "fw");
+    ok(!singleOk.hasErrors && singleOk.inbound.groups.join("→") === "Z→Y" && singleOk.publicLbs[0].name === "ELB-FW-Inbound" && st2.groups[2].intName === "Subnet-FW-Inbound-1" &&
+       lpm(hubEff(singleOk, "RT-FW-Inbound-1"), "10.4.0.4").via === st2.groups[1].vip,
+       "single tier: an inbound-only group in front of the last hop", errs(singleOk).join("; "));
+  }
+
+  /* ── management subnet per tier ── */
+  {
+    const one = mk().p;
+    ok(one.hub.subnets.find(x => x.name === "Subnet-Reserved-Hub").cidr === "10.0.6.0/24" && one.nva.tiers.map(t => t.mgmtSubnet).join() === "10.0.7.0/24,10.0.7.0/24" &&
+       one.nva.tiers.flatMap(t => t.instances.map(i => i.mgmt)).join() === "10.0.7.4,10.0.7.5,10.0.7.6,10.0.7.7" && one.summary.mgmtSplit === false,
+       "default: one management subnet for every NVA, addresses unchanged");
+    const { p, s } = mk(st => { st.security.nvaMgmtSplit = true; });
+    const sn = (n) => p.hub.subnets.find(x => x.name === n);
+    ok(sn("Subnet-NVA-Management-EW").cidr === "10.0.6.0/24" && sn("Subnet-NVA-Management").cidr === "10.0.7.0/24" && !sn("Subnet-Reserved-Hub") && !p.hasErrors,
+       "split: East-West management takes the reserved /24, nothing else moves");
+    ok(tierOf(p, "ns").instances.map(i => i.mgmt).join() === "10.0.7.4,10.0.7.5" && tierOf(p, "ew").instances.map(i => i.mgmt).join() === "10.0.6.4,10.0.6.5" &&
+       tierOf(p, "ew").mgmtName === "Subnet-NVA-Management-EW" && p.summary.mgmtSplit === true,
+       "each tier's appliances are managed from their own subnet");
+    const gw = byId(p.routeTables, "RT-GatewaySubnet"), mg = byId(p.routeTables, "RT-NVA-Mgmt"), nsg = byId(p.nsgs, "NSG-NVA-Mgmt");
+    ok(gw.routes.filter(r => /^To-NVA-Mgmt/.test(r.name)).map(r => r.prefix).join() === "10.0.7.0/24,10.0.6.0/24" && mg.appliesTo === "Subnet-NVA-Management, Subnet-NVA-Management-EW",
+       "both management subnets are routed through the inspector and share the management route table");
+    ok(nsg.appliesTo === "Subnet-NVA-Management, Subnet-NVA-Management-EW" && nsg.rules.find(r => r.name === "AllowNVAMgmt").dst === "10.0.7.0/24, 10.0.6.0/24" &&
+       !nsg.rules.some(r => r.action === "Allow" && /10\.0\.[67]\.0\/24/.test(r.src)) && /stay apart/.test(nsg.note),
+       "the NSG admits the admin sources to both, and neither management subnet to the other");
+    const onprem = "192.168.1.10";
+    const gwEff = [...p.hub.prefixes.map(h => ({ prefix: h, src: "SYS", via: "vnet" })), ...udrs(gw)];
+    const mgEff = [...p.hub.prefixes.map(h => ({ prefix: h, src: "SYS", via: "vnet" })), ...udrs(mg)];
+    ok(lpm(gwEff, "10.0.6.4").via === p.ewHop.ip && lpm(mgEff, onprem).via === p.ewHop.ip, "on-premises admin sessions to the East-West management subnet cross the same inspector both ways");
+    ok(p.msgs.some(m => m.level === "info" && /management networks are separate per tier/.test(m.title) && m.field === "security"), "a finding explains the split");
+    ok(/\| Options \|[^\n]*NVA management subnet per tier/.test(X.buildMarkdown(p, s, "2026-12-10")), "markdown report lists the option");
+    const singleArch = mk(st => { st.security.arch = "single"; st.security.nvaMgmtSplit = true; }).p;
+    ok(singleArch.summary.mgmtSplit === false && !singleArch.hub.subnets.some(x => x.name === "Subnet-NVA-Management-EW"), "single tier: one tier, one management subnet");
+    const auto = mk(st => { st.azure.mode = "auto"; st.security.nvaMgmtSplit = true; }).p;
+    ok(!auto.hasErrors && auto.hub.subnets.some(x => x.name === "Subnet-NVA-Management-EW" && !x.reserved), "auto mode packs the second management subnet");
   }
 }
 
