@@ -23,6 +23,8 @@
   const saveUi = () => { try { localStorage.setItem(LS_UI, JSON.stringify(ui)); } catch (e) { /* private mode */ } };
   let spokeFilter = "";
   let lastErrCount = 0;
+  let prevCidrs = null;          // spoke id → range of the previous build
+  let movedFrom = {};            // spoke id → old range, for spokes the last change moved
   const debounce = (fn, ms) => { let h; return () => { clearTimeout(h); h = setTimeout(fn, ms); }; };
 
   /* dropdown/value lists live in config.js, safe fallbacks here */
@@ -138,10 +140,11 @@
   }
 
   /** apply a destructive change, then offer Undo (restores the whole design) */
-  function withUndo(label, mutate) {
+  function withUndo(label, mutate, quiet) {
     const before = JSON.stringify(state);
     mutate();
-    toast(label, { action: "Undo", onAction: () => {
+    const n = quiet ? 0 : Object.keys(movedFrom).length;
+    toast(n ? `${label} · ${n} unlocked spoke${n === 1 ? "" : "s"} moved` : label, { action: "Undo", onAction: () => {
       state = JSON.parse(before);
       writeInputs();
       recompute();
@@ -331,7 +334,29 @@
     recompute();
   });
 
-  /* ── spoke dynamic rows (name · env · size, with the allocation below) ── */
+  /* ── spoke dynamic rows (name · env · size · lock, with the allocation below) ── */
+  const LOCK_OPEN = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="3" y="7.2" width="10" height="6.6" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.4 7.2V5a2.6 2.6 0 0 1 5-1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+  const LOCK_SHUT = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="3" y="7.2" width="10" height="6.6" rx="1.4" fill="currentColor" fill-opacity=".18" stroke="currentColor" stroke-width="1.4"/><path d="M5.4 7.2V5a2.6 2.6 0 0 1 5.2 0v2.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+  const allocById = () => {
+    const m = {};
+    ((plan && plan.pools) || []).forEach(p => p.allocs.forEach(al => { m[al.id] = al; }));
+    return m;
+  };
+  const isNamed = (s) => String(s.name || "").trim() !== "";
+  /** lock = remember the range the spoke has right now; unlock = let the allocator place it again */
+  function setLock(s, on) {
+    if (!on) { delete s.locked; delete s.cidr; return true; }
+    const al = allocById()[s.id];
+    if (!al) return false;
+    s.locked = true;
+    s.cidr = al.cidr;
+    return true;
+  }
+  const announceMoves = () => {
+    const n = Object.keys(movedFrom).length;
+    if (n) toast(`${n} unlocked spoke${n === 1 ? "" : "s"} got a new range`);
+  };
+
   function renderSpokeRows() {
     const wrap = $("#spoke-list");
     wrap.innerHTML = "";
@@ -339,24 +364,48 @@
     const q = spokeFilter.trim().toLowerCase();
     let shown = 0;
     all.forEach((s) => {
-      if (q && !`${s.name} ${s.env} ${s.size}`.toLowerCase().includes(q)) return;
+      if (q && !`${s.name} ${s.env} ${s.size} ${s.locked ? "locked " + (s.cidr || "") : ""}`.toLowerCase().includes(q)) return;
       shown++;
+      const locked = !!s.locked;
       const row = document.createElement("div");
-      row.className = "spoke-row";
+      row.className = "spoke-row" + (locked ? " locked" : "");
       row.dataset.id = String(s.id);
       row.innerHTML =
         `<input type="text" autocomplete="off" spellcheck="false" placeholder="workload name…" aria-label="Spoke name" value="${esc(s.name)}" data-f="name">` +
         `<input type="text" autocomplete="off" spellcheck="false" placeholder="env…" aria-label="Environment" list="env-list" value="${esc(s.env)}" data-f="env">` +
-        `<select aria-label="Spoke size" data-f="size">` +
+        `<select aria-label="Spoke size" data-f="size"${locked ? ' disabled title="Unlock to change the size, or type a range with another prefix"' : ""}>` +
           (CFG.spokeSizes || []).map(z => `<option value="${esc(z.value)}"${s.size === z.value ? " selected" : ""}>${esc(z.name)}</option>`).join("") +
         `</select>` +
-        `<button class="btn danger-ghost" type="button" aria-label="Remove spoke ${esc(s.name || "")}" title="Remove">${TRASH}</button>` +
-        `<div class="spoke-meta"></div>`;
-      row.querySelectorAll("input").forEach(inp => {
+        `<button class="btn icon-btn lock-btn" type="button" aria-pressed="${locked ? "true" : "false"}" aria-label="${locked ? "Unlock" : "Lock"} the address range of ${esc(s.name || "this spoke")}" title="${locked ? "Locked: this range never changes. Click to unlock." : "Lock this range so it never changes"}">${locked ? LOCK_SHUT : LOCK_OPEN}</button>` +
+        `<button class="btn danger-ghost del-btn" type="button" aria-label="Remove spoke ${esc(s.name || "")}" title="Remove">${TRASH}</button>` +
+        `<div class="spoke-meta">` +
+          (locked
+            ? `<input type="text" class="pin-cidr mono" autocomplete="off" spellcheck="false" aria-label="Locked address range of ${esc(s.name || "this spoke")}" value="${esc(s.cidr || "")}">`
+            : `<b class="meta-cidr mono"></b>`) +
+          `<span class="meta-name mono"></span><span class="meta-msg"></span>` +
+        `</div>`;
+      row.querySelectorAll("input[data-f]").forEach(inp => {
         inp.addEventListener("input", () => { s[inp.dataset.f] = inp.value; recompute(false); });
       });
-      row.querySelector("select").addEventListener("change", (ev) => { s.size = ev.target.value; recompute(); });
-      row.querySelector("button").addEventListener("click", () => {
+      const sizeSel = row.querySelector("select");
+      sizeSel.addEventListener("change", (ev) => { s.size = ev.target.value; recompute(); announceMoves(); });
+      const pin = row.querySelector(".pin-cidr");
+      if (pin) pin.addEventListener("input", () => {
+        s.cidr = pin.value.trim();
+        const p = C.parseCidr(s.cidr);            // a typed /22 makes it a Medium, and so on
+        const z = p.ok && (CFG.spokeSizes || []).find(x => x.prefix === p.prefix);
+        if (z && z.value !== s.size) { s.size = z.value; sizeSel.value = z.value; }
+        recompute(false);
+      });
+      row.querySelector(".lock-btn").addEventListener("click", () => {
+        if (s.locked) setLock(s, false);
+        else if (!setLock(s, true)) { toast(isNamed(s) ? "No range to lock yet: check the findings first" : "Name the spoke first, then lock it"); return; }
+        renderSpokeRows(); recompute();
+        if (!s.locked) announceMoves();
+        const b = $(`#spoke-list .spoke-row[data-id="${s.id}"] .lock-btn`);
+        if (b) b.focus();
+      });
+      row.querySelector(".del-btn").addEventListener("click", () => {
         withUndo(`Removed spoke ${s.name || ""}`.trim(), () => {
           state.spokes = state.spokes.filter(x => x !== s);
           renderSpokeRows(); recompute();
@@ -377,8 +426,20 @@
     recompute();
   });
   $("#spoke-filter").addEventListener("input", (ev) => { spokeFilter = ev.target.value; renderSpokeRows(); syncRowFeedback(); });
+  $("#btn-lock-all").addEventListener("click", () => {
+    const named = (state.spokes || []).filter(isNamed);
+    if (named.length && named.every(s => s.locked)) {
+      withUndo("Unlocked all spokes", () => { named.forEach(s => setLock(s, false)); renderSpokeRows(); recompute(); });
+      return;
+    }
+    let n = 0;
+    named.forEach(s => { if (!s.locked && setLock(s, true)) n++; });
+    renderSpokeRows(); recompute();
+    toast(n ? `Locked ${n} spoke${n === 1 ? "" : "s"}: their ranges will not change` : "Nothing to lock yet");
+  });
 
-  /* bulk add: one spoke per line, "name, env, size" (commas, tabs or spaces) */
+  /* bulk add: one spoke per line, "name, env, size" (commas, tabs or spaces).
+     A range on the line (10.4.8.0/22) adds the spoke LOCKED to it: existing VNets. */
   function parseSpokeLines(text) {
     const sizes = CFG.spokeSizes || [];
     const dfltEnv = (CFG.defaults && CFG.defaults.environment) || "prod";
@@ -397,13 +458,21 @@
       const toks = line.split(/[,;\t ]+/).map(x => x.trim()).filter(Boolean);
       if (!toks.length) return;
       if (i === 0 && /^(name|workload|spoke)$/i.test(toks[0])) return;        // header row
-      const sp = { name: toks[0], env: null, size: null };
+      const sp = { name: toks[0], env: null, size: null, cidr: null };
       toks.slice(1).forEach(tok => {
         const z = sizeOf(tok);
-        if (z && !sp.size) sp.size = z;
+        if (/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(tok)) { if (!sp.cidr) sp.cidr = tok; }
+        else if (z && !sp.size) sp.size = z;
         else if (!sp.env) sp.env = tok;
       });
-      out.push({ name: sp.name, env: sp.env || dfltEnv, size: sp.size || dfltSize });
+      if (sp.cidr) {                                   // the range decides the size when it can
+        const p = C.parseCidr(sp.cidr);
+        const z = p.ok && sizes.find(x => x.prefix === p.prefix);
+        if (z) sp.size = z.value;
+      }
+      const row = { name: sp.name, env: sp.env || dfltEnv, size: sp.size || dfltSize };
+      if (sp.cidr) { row.locked = true; row.cidr = sp.cidr; }
+      out.push(row);
     });
     return out;
   }
@@ -423,7 +492,7 @@
     const rows = parseSpokeLines($("#bulk-text").value);
     if (!rows.length) { toast("Nothing to add: one spoke per line"); return; }
     withUndo(`Added ${rows.length} spoke${rows.length === 1 ? "" : "s"}`, () => {
-      rows.forEach(r => state.spokes.push({ id: ++seq, name: r.name, env: r.env, size: r.size }));
+      rows.forEach(r => state.spokes.push(Object.assign({ id: ++seq }, r)));
       spokeFilter = ""; $("#spoke-filter").value = "";
       $("#bulk-text").value = ""; $("#bulk-add").textContent = "Add spokes";
       toggleBulk(false);
@@ -431,8 +500,24 @@
     });
   });
 
+  /* which unlocked spokes the last change moved (size changes of the spoke itself do not count) */
+  function trackMoves(immediate) {
+    const now = {};
+    const locked = {};
+    ((plan && plan.pools) || []).forEach(p => p.allocs.forEach(al => { now[al.id] = al.cidr; locked[al.id] = al.locked; }));
+    movedFrom = {};
+    if (!plan.ok) return;
+    if (prevCidrs && immediate !== false) {
+      Object.keys(now).forEach(id => {
+        const was = prevCidrs[id];
+        if (was && was !== now[id] && !locked[id] && was.split("/")[1] === now[id].split("/")[1]) movedFrom[id] = was;
+      });
+    }
+    prevCidrs = now;
+  }
+
   /* per-row feedback that must not rebuild the rows (keeps typing focus):
-     on-prem validation errors, and each spoke's address range + VNet name */
+     on-prem validation errors, and each spoke's address range, name and state */
   function syncRowFeedback() {
     $$("#onprem-list .onprem-row").forEach((row, i) => {
       const m = plan.msgs.find(x => x.level === "err" && x.field === `onprem:${i}`);
@@ -443,17 +528,33 @@
       msg.hidden = !m;
       msg.textContent = m ? m.text.replace(/\s*\(Section [\d.]+\)\.?\s*$/, "") : "";
     });
-    const byId = {};
-    (plan.pools || []).forEach(p => p.allocs.forEach(al => { byId[al.id] = al; }));
+    const byId = allocById();
     $$("#spoke-list .spoke-row").forEach(row => {
       const meta = row.querySelector(".spoke-meta");
       const s = (state.spokes || []).find(x => String(x.id) === row.dataset.id);
       if (!meta || !s) return;
       const al = byId[s.id];
-      if (!String(s.name || "").trim()) { meta.className = "spoke-meta draft"; meta.textContent = "Draft: give it a name to allocate a range"; }
-      else if (al) { meta.className = "spoke-meta"; meta.innerHTML = `<b class="mono">${esc(al.cidr)}</b> <span class="mono">${esc(al.name)}</span>`; }
-      else { meta.className = "spoke-meta err"; meta.textContent = plan.ok ? "Not allocated: see the findings" : "Waiting for a valid design"; }
+      const e = plan.msgs.find(x => x.level === "err" && x.field === `spoke:${s.id}`);
+      let cls = "spoke-meta", msg = "";
+      if (!isNamed(s)) { cls += " draft"; msg = "Draft: give it a name to allocate a range"; }
+      else if (e) { cls += " err"; msg = e.text.replace(/\s*Fix the range or unlock the spoke\.\s*$/, "").replace(/\s*\(Section [\d.]+\)\.?\s*$/, "."); }
+      else if (!al) { cls += " err"; msg = plan.ok ? "Not allocated: see the findings" : "Waiting for a valid design"; }
+      else if (movedFrom[s.id]) { cls += " moved"; msg = `moved from ${movedFrom[s.id]}`; }
+      meta.className = cls;
+      const cidrEl = meta.querySelector(".meta-cidr");
+      if (cidrEl) cidrEl.textContent = al ? al.cidr : "";
+      meta.querySelector(".meta-name").textContent = al ? al.name : "";
+      meta.querySelector(".meta-msg").textContent = msg;
+      const pin = meta.querySelector(".pin-cidr");
+      if (pin) {
+        pin.classList.toggle("invalid", !!e);
+        if (e) pin.setAttribute("aria-invalid", "true"); else pin.removeAttribute("aria-invalid");
+      }
     });
+    const named = (state.spokes || []).filter(isNamed);
+    const lockAll = $("#btn-lock-all");
+    lockAll.hidden = named.length === 0;
+    lockAll.textContent = named.length && named.every(s => s.locked) ? "Unlock all" : "Lock all";
   }
 
   /* ── ordered NVA group rows per tier (chained by sort order) ── */
@@ -642,6 +743,11 @@
     if (field.startsWith("onprem:")) {
       return { step: "network", sel: `#onprem-list .onprem-row:nth-child(${Number(field.slice(7)) + 1}) input[data-f="cidr"]` };
     }
+    if (field.startsWith("spoke:")) {
+      const row = `#spoke-list .spoke-row[data-id="${field.slice(6)}"]`;
+      const el = document.querySelector(row);
+      return { step: "workloads", sel: !el ? "#card-spokes" : el.querySelector(".pin-cidr") ? `${row} .pin-cidr` : `${row} input[data-f="name"]` };
+    }
     return ({
       "az-cidr":  { step: "network", sel: "#az-cidr" },
       "az-mode":  { step: "network", sel: 'input[name="az-mode"]:checked' },
@@ -809,7 +915,7 @@
     const MAXROWS = 300;
     html += tbl(["VNet (CAF name)", "Workload", "Env", "Size", "CIDR", "Route table"],
       allAllocs.slice(0, MAXROWS).map(a =>
-        `<tr><td class="mono">${esc(a.name)}</td><td>${esc(a.label)}</td><td>${esc(a.env)}</td><td>${esc(a.size)}</td><td class="mono">${a.cidr}</td><td class="mono">${esc(a.rtName)}</td></tr>`).join(""));
+        `<tr><td class="mono">${esc(a.name)}</td><td>${esc(a.label)}</td><td>${esc(a.env)}</td><td>${esc(a.size)}</td><td class="mono">${a.cidr}${a.locked ? " " + pill("locked", "info") : ""}</td><td class="mono">${esc(a.rtName)}</td></tr>`).join(""));
     if (allAllocs.length > MAXROWS) html += `<p class="hint">…and ${fmt(allAllocs.length - MAXROWS)} more, the CSV / Markdown exports contain the full list.</p>`;
 
     // template breakdowns, worked example per template kind with real CAF names
@@ -1123,9 +1229,10 @@
         withUndo(`Loaded ${f.name}`, () => {
           state = normalizeLegacy(Object.assign(E.defaultState(), data.state));
           state.onprem = Array.isArray(data.state.onprem) ? data.state.onprem : [];
+          prevCidrs = null;
           writeInputs();
           recompute();
-        });
+        }, true);
       } catch (err) {
         toast("Could not load: " + err.message);
       }
@@ -1138,9 +1245,10 @@
       state = E.defaultState();
       diagramExpanded = false;
       spokeFilter = ""; $("#spoke-filter").value = "";
+      prevCidrs = null;
       writeInputs();
       recompute();
-    });
+    }, true);
   });
 
   /* ───────────────────────── tabs ─────────────────────────────
@@ -1214,7 +1322,8 @@
     const svcOn = Object.values(state.services).filter(Boolean).length;
     $("#sum-hub").textContent = `${archName} · ${hyb} · ${svcOn} services`;
     const nSp = (state.spokes || []).filter(s => String(s.name || "").trim()).length;
-    $("#sum-workloads").textContent = `${nSp} spoke${nSp === 1 ? "" : "s"}`;
+    const nLocked = (state.spokes || []).filter(s => s.locked && String(s.name || "").trim()).length;
+    $("#sum-workloads").textContent = `${nSp} spoke${nSp === 1 ? "" : "s"}${nLocked ? ` · ${nLocked} locked` : ""}`;
     const worst = {};
     plan.msgs.forEach(m => {
       const t = fieldTarget(m.field);
@@ -1290,6 +1399,7 @@
     syncAdvanced();
     renderHealth();
     syncSteps();
+    trackMoves(immediate);
     syncRowFeedback();
     renderPoolMeters();
     syncExportGate();

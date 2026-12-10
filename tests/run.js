@@ -493,7 +493,7 @@ section("Scenario 8, validation + error gate + legacy shapes");
 section("Scenario 9, findings point at their input");
 {
   const FIELDS = new Set(["az-cidr", "az-mode", "onprem", "conn", "security", "services", "spokes"]);
-  const valid = (f) => FIELDS.has(f) || /^onprem:\d+$/.test(f);
+  const valid = (f) => FIELDS.has(f) || /^onprem:\d+$/.test(f) || /^spoke:.+$/.test(f);
   const cases = [
     ["default", s => {}],
     ["small supernet", s => { s.azure.cidr = "10.10.0.0/20"; }],
@@ -524,6 +524,190 @@ section("Scenario 9, findings point at their input");
   ok(fieldOf(s => {}, /FastPath/) === "conn", "FastPath warning → hybrid connectivity");
   ok(fieldOf(s => { s.security.ns.groups = [{ kind: "vm", count: 1 }]; }, /Single-instance/) === "security", "single-instance NVA → inspection");
   ok(fieldOf(s => { s.spokes = [{ id: 1, name: "a", env: "prod", size: "M" }, { id: 2, name: "a", env: "prod", size: "M" }]; }, /Duplicate/) === "spokes", "duplicate spoke names → spokes");
+}
+
+/* ════════ scenario 10: locked spokes never move ══════════════════════ */
+/* A locked spoke keeps its range through every other change. Unlocked
+   spokes are re-packed around the locked ones; an unusable lock is an
+   error on that spoke, never a silent renumbering.                      */
+section("Scenario 10, locked spokes");
+{
+  const cidrs = (p) => Object.fromEntries(p.pools.flatMap(x => x.allocs).map(a => [a.id, a.cidr]));
+  const allocList = (p) => p.pools.flatMap(x => x.allocs);
+  const errTitles = (p) => p.msgs.filter(m => m.level === "err").map(m => m.title);
+  const lockAll = (s) => { const m = cidrs(E.buildPlan(s)); s.spokes.forEach(x => { x.locked = true; x.cidr = m[x.id]; }); return m; };
+  /* generic hygiene for any plan: no overlap between spokes or with hub subnets, all inside the supernet */
+  const hygiene = (p, s) => {
+    const M = C.parseCidr(s.azure.cidr);
+    const blocks = [...allocList(p).map(a => ({ n: a.name, ...C.parseCidr(a.cidr) })),
+                    ...p.hub.subnets.map(h => ({ n: h.name, ...C.parseCidr(h.cidr) }))];
+    const bad = [];
+    for (let i = 0; i < blocks.length; i++) {
+      if (!C.contains(M.base, M.prefix, blocks[i].base, blocks[i].prefix)) bad.push(`${blocks[i].n} outside supernet`);
+      for (let j = i + 1; j < blocks.length; j++) {
+        if (C.overlaps(blocks[i].base, blocks[i].prefix, blocks[j].base, blocks[j].prefix)) bad.push(`${blocks[i].n} x ${blocks[j].n}`);
+      }
+    }
+    allocList(p).forEach(a => {
+      if (!p.pools.some(pl => C.contains(pl.base, pl.prefix, a.base, a.prefix))) bad.push(`${a.name} outside every pool`);
+    });
+    return bad;
+  };
+
+  /* no locks → byte-for-byte the pre-lock allocation */
+  const ref0 = E.defaultState();
+  ok(JSON.stringify(Object.values(cidrs(E.buildPlan(ref0)))) === JSON.stringify(["10.4.0.0/22", "10.4.4.0/22", "10.5.240.0/20", "10.6.0.0/24", "10.6.1.0/24"]),
+     "reference, no locks: allocation unchanged");
+  const auto0 = E.defaultState(); auto0.azure.mode = "auto";
+  ok(JSON.stringify(Object.values(cidrs(E.buildPlan(auto0)))) === JSON.stringify(["10.0.64.0/22", "10.0.68.0/22", "10.0.112.0/20", "10.0.128.0/24", "10.0.130.0/24"]),
+     "auto, no locks: allocation unchanged");
+  ok(allocList(E.buildPlan(ref0)).every(a => a.locked === false) && E.buildPlan(ref0).summary.lockedSpokes === 0, "unlocked spokes are flagged locked = false");
+
+  /* reference: delete a neighbour, the locked spoke stays, the new one fills the hole */
+  {
+    const s = E.defaultState();
+    s.spokes[1].locked = true; s.spokes[1].cidr = "10.4.4.0/22";            // erp
+    s.spokes = s.spokes.filter(x => x.id !== 1);                            // remove crm-prod
+    let p = E.buildPlan(s);
+    ok(cidrs(p)[2] === "10.4.4.0/22" && allocList(p).find(a => a.id === 2).locked, "locked spoke keeps its range when the spoke before it is removed");
+    s.spokes.push({ id: 9, name: "new", env: "prod", size: "M" });
+    p = E.buildPlan(s);
+    ok(cidrs(p)[9] === "10.4.0.0/22" && cidrs(p)[2] === "10.4.4.0/22", "a new spoke takes the first free slot around the locked one");
+    ok(!p.hasErrors && hygiene(p, s).length === 0, "plan stays valid and overlap-free", hygiene(p, s).join("; "));
+    ok(p.summary.lockedSpokes === 1, "summary counts locked spokes");
+  }
+  /* reference: lock everything, then churn */
+  {
+    const s = E.defaultState();
+    const before = lockAll(s);
+    s.spokes.splice(0, 1);                                                    // drop crm-prod
+    s.spokes.unshift({ id: 20, name: "first", env: "prod", size: "L" });      // new spokes at the front
+    s.spokes.push({ id: 21, name: "last", env: "dev", size: "S" }, { id: 22, name: "mid", env: "prod", size: "M" });
+    const p = E.buildPlan(s);
+    const now = cidrs(p);
+    ok([2, 3, 4, 5].every(id => now[id] === before[id]), "lock all: no locked spoke moves after add / remove / reorder");
+    ok(now[20] === "10.5.224.0/20" && now[22] === "10.4.0.0/22" && now[21] === "10.6.2.0/24", "new spokes use the free slots (Large top-down, Medium bottom-up, Small next)");
+    ok(!p.hasErrors && hygiene(p, s).length === 0, "churned plan is valid and overlap-free", errTitles(p).concat(hygiene(p, s)).join("; "));
+  }
+  /* reference: a hand-entered range (existing VNet) is honoured, others flow around it */
+  {
+    const s = E.defaultState();
+    s.spokes.push({ id: 9, name: "legacy", env: "prod", size: "M", locked: true, cidr: "10.5.244.0/22" });   // inside the top /20
+    const p = E.buildPlan(s);
+    ok(cidrs(p)[9] === "10.5.244.0/22" && cidrs(p)[3] === "10.5.224.0/20", "hand-entered locked range is kept; the Large spoke moves down to the next free /20");
+    ok(!p.hasErrors && hygiene(p, s).length === 0, "brownfield pin: valid and overlap-free", hygiene(p, s).join("; "));
+  }
+  /* unusable locks are errors on their own spoke, and nothing else is disturbed */
+  {
+    const bad = (mut) => { const s = E.defaultState(); mut(s); const p = E.buildPlan(s); return { p, s, m: p.msgs.filter(x => x.level === "err") }; };
+    let r = bad(s => { s.spokes[1].locked = true; s.spokes[1].cidr = "10.4.4.0/24"; });
+    ok(r.m.length === 1 && /does not match its size/.test(r.m[0].title) && r.m[0].field === "spoke:2" && r.p.hasErrors, "wrong prefix for the size → error on that spoke");
+    ok(cidrs(r.p)[2] === undefined && cidrs(r.p)[1] === "10.4.0.0/22", "the spoke with the bad lock is left unallocated; neighbours unaffected");
+    r = bad(s => { s.spokes[0].locked = true; s.spokes[0].cidr = "10.6.0.0/22"; });
+    ok(r.m.length === 1 && /outside its pool/.test(r.m[0].title) && r.m[0].field === "spoke:1", "Medium locked into the Small pool → outside its pool");
+    r = bad(s => { s.spokes[0].locked = true; s.spokes[0].cidr = "10.4.0.0/22"; s.spokes[1].locked = true; s.spokes[1].cidr = "10.4.0.0/22"; });
+    ok(r.m.length === 1 && /overlaps/.test(r.m[0].title) && r.m[0].field === "spoke:2" && cidrs(r.p)[1] === "10.4.0.0/22", "two locks on one range → error on the second only");
+    r = bad(s => { s.spokes[0].locked = true; s.spokes[0].cidr = "10.4.1.0/22"; });
+    ok(r.m.length === 1 && /not aligned/.test(r.m[0].title), "misaligned locked range → error");
+    r = bad(s => { s.spokes[0].locked = true; s.spokes[0].cidr = ""; });
+    ok(r.m.length === 1 && /is invalid/.test(r.m[0].title), "locked without a range → error");
+    r = bad(s => { s.spokes[0].locked = true; s.spokes[0].cidr = "172.16.0.0/22"; });
+    ok(r.m.length === 1 && /outside the supernet/.test(r.m[0].title), "locked range outside the supernet → error");
+    r = bad(s => { s.spokes[3].locked = true; s.spokes[3].cidr = "10.6.1.0/24"; });     // crm-dev locked onto crm-test's usual slot
+    ok(r.m.length === 0 && cidrs(r.p)[4] === "10.6.1.0/24" && cidrs(r.p)[5] === "10.6.0.0/24", "locking onto a slot an unlocked spoke used simply moves the unlocked one");
+  }
+  /* reference: locked Mediums can fragment the pool for a Large → explicit error, not an overlap */
+  {
+    const s = E.defaultState();
+    s.spokes = Array.from({ length: 32 }, (_, i) => ({ id: i + 1, name: "pin" + i, env: "prod", size: "M", locked: true, cidr: C.cidr(C.parseCidr("10.4.0.0/15").base + i * 4096, 22) }));
+    s.spokes.push({ id: 99, name: "big", env: "prod", size: "L" });
+    const p = E.buildPlan(s);
+    ok(p.msgs.some(m => m.level === "err" && /No free \/20 slot/.test(m.title) && m.field === "spoke:99"), "fragmented pool: the spoke that cannot fit gets its own error");
+    ok(hygiene(p, s).length === 0, "fragmented pool: still no overlaps", hygiene(p, s).join("; "));
+  }
+  /* auto mode: locks anchor their environment's pool */
+  {
+    const s = E.defaultState(); s.azure.mode = "auto";
+    const before = lockAll(s);
+    s.spokes.push({ id: 9, name: "n1", env: "prod", size: "L" }, { id: 10, name: "n2", env: "prod", size: "L" }, { id: 11, name: "n3", env: "prod", size: "L" }, { id: 12, name: "n4", env: "dev", size: "S" });
+    const p = E.buildPlan(s);
+    const now = cidrs(p);
+    ok([1, 2, 3, 4, 5].every(id => now[id] === before[id]), "auto: locked spokes keep their ranges while their environments grow");
+    ok([9, 10, 11, 12].every(id => now[id]), "auto: every new spoke is allocated (extra pool when the anchored one is full)");
+    ok(p.pools.some(pl => /\(2\)/.test(pl.name)), "auto: overflow goes to a second pool for that environment");
+    ok(!p.hasErrors && hygiene(p, s).length === 0, "auto: valid and overlap-free", errTitles(p).concat(hygiene(p, s)).join("; "));
+    const sr = p.routeTables.find(r => r.name === "RT-Spoke-Workloads");
+    ok(p.pools.every(pl => sr.routes.some(r => r.prefix === pl.cidr)), "auto: every pool, including the extra one, is steered from the spoke route table");
+  }
+  {
+    const s = E.defaultState(); s.azure.mode = "auto";
+    s.spokes[0].locked = true; s.spokes[0].cidr = "10.0.64.0/22";
+    const hubBefore = E.buildPlan(s).hub.subnets.map(h => h.cidr).join();
+    s.services.jump = false; s.services.mgmt = false; s.security.arch = "azfw";           // hub changes shape
+    const p = E.buildPlan(s);
+    ok(p.hub.subnets.map(h => h.cidr).join() !== hubBefore && cidrs(p)[1] === "10.0.64.0/22", "auto: hub re-packs, the locked spoke does not move");
+    ok(!p.hasErrors && hygiene(p, s).length === 0, "auto: still valid and overlap-free after the hub changed", errTitles(p).concat(hygiene(p, s)).join("; "));
+    const s2 = E.defaultState(); s2.azure.mode = "auto"; s2.spokes[0].locked = true; s2.spokes[0].cidr = "10.0.4.0/22";
+    const p2 = E.buildPlan(s2);
+    ok(p2.msgs.some(m => m.level === "err" && /inside the hub block/.test(m.title) && m.field === "spoke:1"), "auto: a lock inside the hub block is an error");
+  }
+  /* auto: scattered locked ranges of one environment become separate pools, never one block swallowing the hub */
+  {
+    const s = E.defaultState(); s.azure.mode = "auto";
+    s.spokes = [
+      { id: 1, name: "a", env: "prod", size: "M", locked: true, cidr: "10.0.16.0/22" },
+      { id: 2, name: "b", env: "prod", size: "M", locked: true, cidr: "10.0.200.0/22" },
+      { id: 3, name: "c", env: "dev", size: "S", locked: true, cidr: "10.0.100.0/24" },
+      { id: 4, name: "d", env: "prod", size: "M" }, { id: 5, name: "e", env: "dev", size: "S" },
+    ];
+    const p = E.buildPlan(s);
+    const hubP = C.parseCidr(p.hub.prefixes[0]);
+    ok(!p.hasErrors && hygiene(p, s).length === 0, "auto, scattered locks: valid and overlap-free", errTitles(p).concat(hygiene(p, s)).join("; "));
+    ok(p.pools.every(pl => !C.overlaps(pl.base, pl.prefix, hubP.base, hubP.prefix)), "auto, scattered locks: no pool overlaps the hub");
+    let poolClash = 0;
+    for (let i = 0; i < p.pools.length; i++) for (let j = i + 1; j < p.pools.length; j++) if (C.overlaps(p.pools[i].base, p.pools[i].prefix, p.pools[j].base, p.pools[j].prefix)) poolClash++;
+    ok(poolClash === 0, "auto, scattered locks: pools do not overlap each other");
+    ok(cidrs(p)[1] === "10.0.16.0/22" && cidrs(p)[2] === "10.0.200.0/22" && cidrs(p)[3] === "10.0.100.0/24", "auto, scattered locks: every locked range honoured");
+  }
+  /* deterministic churn: lock a random subset, mutate, locked ones never move, plan never overlaps */
+  {
+    let seed = 7; const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+    let moved = 0, dirtyPlans = 0, runs = 0;
+    ["reference", "auto"].forEach(mode => {
+      for (let round = 0; round < 25; round++) {
+        const s = E.defaultState(); s.azure.mode = mode;
+        s.spokes = Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: "w" + i, env: ["prod", "dev", "test"][rnd(3)], size: ["S", "M", "L"][rnd(3)] }));
+        const m0 = cidrs(E.buildPlan(s));
+        const lockedIds = s.spokes.filter(() => rnd(2) === 0).map(x => { x.locked = true; x.cidr = m0[x.id]; return x.id; });
+        for (let step = 0; step < 6; step++) {
+          const op = rnd(4);
+          const unl = s.spokes.filter(x => !x.locked);
+          if (op === 0 && unl.length) s.spokes = s.spokes.filter(x => x !== unl[rnd(unl.length)]);
+          else if (op === 1) s.spokes.splice(rnd(s.spokes.length + 1), 0, { id: 100 + round * 10 + step, name: "n" + step, env: ["prod", "dev", "test", "uat"][rnd(4)], size: ["S", "M", "L"][rnd(3)] });
+          else if (op === 2 && unl.length) unl[rnd(unl.length)].size = ["S", "M", "L"][rnd(3)];
+          else if (mode === "auto") s.services[["jump", "mgmt", "kv", "mon"][rnd(4)]] = rnd(2) === 0;
+          const p = E.buildPlan(s);
+          const m = cidrs(p);
+          runs++;
+          if (lockedIds.some(id => m[id] !== m0[id])) moved++;
+          if (hygiene(p, s).length) dirtyPlans++;
+        }
+      }
+    });
+    ok(moved === 0, `churn: locked spokes never moved (${runs} rebuilt plans)`);
+    ok(dirtyPlans === 0, `churn: no overlapping or out-of-pool allocation in ${runs} plans`);
+  }
+  /* exports carry the lock */
+  {
+    const s = E.defaultState(); s.spokes[1].locked = true; s.spokes[1].cidr = "10.4.4.0/22";
+    const p = E.buildPlan(s);
+    ok(/\| vnet-erp-prod-westeurope \|[^\n]*\| yes \|/.test(X.buildMarkdown(p, s, "2026-12-10")), "markdown report marks locked spokes");
+    ok(X.csvVnets(p).split("\r\n").some(l => l.startsWith("vnet-erp-prod-westeurope") && l.endsWith(",yes")), "VNet CSV has a Locked column");
+    const saved2 = JSON.parse(X.designJson(s, "x"));
+    ok(saved2.version === 3 && saved2.state.spokes[1].locked === true && saved2.state.spokes[1].cidr === "10.4.4.0/22", "design file (schema 3) stores the lock and its range");
+    const reloaded = E.buildPlan(Object.assign(E.defaultState(), saved2.state));
+    ok(cidrs(reloaded)[2] === "10.4.4.0/22" && allocList(reloaded).find(a => a.id === 2).locked, "a saved design reloads with the lock intact");
+  }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -1,7 +1,7 @@
 # Azure Landing Zone IP Plan – Design Rationale, CAF Alignment & Governance
 
 ## Document Control
-- **Version:** 5.3
+- **Version:** 5.4
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 

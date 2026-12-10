@@ -1,7 +1,7 @@
 # Azure Landing Zone IP Plan – Implementation & Troubleshooting Runbook
 
 ## Document Control
-- **Version:** 5.3
+- **Version:** 5.4
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -76,6 +76,7 @@ The IP Plan is **one specification published as three files**. Section numbers a
 
 ### Phase 5: Spoke Deployment
 - [ ] Reserve the spoke CIDR via the **IPAM API in the vending pipeline** at the requested T-shirt size (Section 4.1.1, Section 4.4), never hand-pick addresses
+- [ ] **Lock the spoke** in the AzIP-Ranger design with the reserved range (Section 22.1.1), so later edits to the plan can never renumber a deployed VNet
 - [ ] Create spoke VNet from the matching template (Section 4.2 Medium/Large, Section 4.2.1 Small) as a **single-prefix** VNet (Section 15.4), with the DDoS plan associated and `defaultOutboundAccess = false` on every subnet
 - [ ] Peer spoke to hub, **explicitly set all flags per Section 4.3** (or let the AVNM hub-and-spoke connectivity configuration create it):
   - [ ] Spoke side: `UseRemoteGateways = true`, `AllowForwardedTraffic = true`, `AllowVirtualNetworkAccess = true`

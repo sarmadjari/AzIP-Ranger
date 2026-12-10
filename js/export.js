@@ -74,7 +74,7 @@
     lines.push(`## 5. Spoke VNets\n`);
     plan.pools.filter(p => p.allocs.length).forEach(p => {
       lines.push(`### ${p.name} pool, \`${p.cidr}\` (${Math.round(p.used / p.size * 100)}% used)\n`);
-      lines.push(mdTable(["VNet", "Workload", "Env", "Size", "CIDR", "Route table"], p.allocs.map(a => [a.name, a.label, a.env, a.size, a.cidr, a.rtName])));
+      lines.push(mdTable(["VNet", "Workload", "Env", "Size", "CIDR", "Locked", "Route table"], p.allocs.map(a => [a.name, a.label, a.env, a.size, a.cidr, a.locked ? "yes" : "-", a.rtName])));
     });
     const allAllocs = plan.pools.flatMap(p => p.allocs);
     Object.entries(plan.templates).forEach(([k, t]) => {
@@ -124,9 +124,9 @@
   }
 
   function csvVnets(plan) {
-    const rows = [[plan.hub.name, "Hub", "platform", plan.hub.prefixes.join(" + "), plan.summary.region]];
-    plan.pools.forEach(p => p.allocs.forEach(a => rows.push([a.name, "Spoke", a.env, a.cidr, plan.summary.region])));
-    return toCsv(["VNet", "Role", "Environment", "AddressSpace", "Region"], rows);
+    const rows = [[plan.hub.name, "Hub", "platform", plan.hub.prefixes.join(" + "), plan.summary.region, ""]];
+    plan.pools.forEach(p => p.allocs.forEach(a => rows.push([a.name, "Spoke", a.env, a.cidr, plan.summary.region, a.locked ? "yes" : "no"])));
+    return toCsv(["VNet", "Role", "Environment", "AddressSpace", "Region", "Locked"], rows);
   }
   function csvSubnets(plan) {
     const rows = [];
@@ -160,7 +160,7 @@
   }
 
   function designJson(state, savedAt) {
-    return JSON.stringify({ tool: "azip-ranger", version: 2, savedAt: savedAt || new Date().toISOString(), state }, null, 2);
+    return JSON.stringify({ tool: "azip-ranger", version: 3, savedAt: savedAt || new Date().toISOString(), state }, null, 2);
   }
 
   return { buildMarkdown, csvAll, csvVnets, csvSubnets, csvRoutes, csvNsg, designJson, mdTable, toCsv };
