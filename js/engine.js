@@ -789,7 +789,7 @@
     });
     if (azfwDeployed && ewEngine === "azfw") {
       info("Azure Firewall east-west SNAT",
-        "By default Azure Firewall does not SNAT RFC 1918 traffic. For the ILB-symmetry-free spoke↔spoke pattern set Private IP ranges = 255.255.255.255/32 (always SNAT) on the Firewall Policy (Section 6.5).");
+        "By default Azure Firewall does not SNAT RFC 1918 traffic. For spoke↔spoke flows that must not depend on load-balancer symmetry, set Private IP ranges = 255.255.255.255/32 (always SNAT) on the Firewall Policy (Section 6.5).");
     }
     if (arch === "none") {
       warn("No central egress path",
@@ -1894,7 +1894,11 @@
      AzureFirewallSubnet, AzureBastionSubnet, RouteServerSubnet) never
      change, and neither do user-typed names.                            */
   const CAF_ABBR = { RT: "rt", NSG: "nsg", ILB: "lbi", ASG: "asg", Subnet: "snet" };
-  const NAME_TOKEN = /\b(RT|NSG|ILB|ASG|Subnet)-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/g;
+  /* An object name continues with an upper-case letter after the prefix, and every further
+     hyphenated part starts with an upper-case letter or a digit (RT-GatewaySubnet,
+     NSG-EW-Internal, Subnet-EW-Internal-2). Prose that merely begins like a name, such as
+     a hyphenated adjective, does not match and stays as written.                        */
+  const NAME_TOKEN = /\b(RT|NSG|ILB|ASG|Subnet)-[A-Z][A-Za-z0-9]*(?:-[A-Z0-9][A-Za-z0-9]*)*/g;
   function cafName(token, region) {
     const m = /^(RT|NSG|ILB|ASG|Subnet)-(.+)$/.exec(token);
     if (!m) return token;
