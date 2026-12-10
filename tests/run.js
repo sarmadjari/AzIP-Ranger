@@ -487,5 +487,44 @@ section("Scenario 8, validation + error gate + legacy shapes");
   ok(missing.length === 0, "every Section cited by the engine exists as a heading in the IP Plan docs", "missing: " + missing.join(", "));
 }
 
+/* ════════ scenario 9: every finding names the input it is about ══════ */
+/* The UI links each finding to an input ("Show input"); a finding with no
+   field is a dead end, and a wrong field sends the user to the wrong step. */
+section("Scenario 9, findings point at their input");
+{
+  const FIELDS = new Set(["az-cidr", "az-mode", "onprem", "conn", "security", "services", "spokes"]);
+  const valid = (f) => FIELDS.has(f) || /^onprem:\d+$/.test(f);
+  const cases = [
+    ["default", s => {}],
+    ["small supernet", s => { s.azure.cidr = "10.10.0.0/20"; }],
+    ["invalid supernet", s => { s.azure.cidr = "nope"; }],
+    ["on-prem overlap + bad row", s => { s.onprem = [{ name: "ok", cidr: "192.168.0.0/16" }, { name: "clash", cidr: "10.4.0.0/16" }, { name: "bad", cidr: "1.2.3/99" }]; }],
+    ["no gateway", s => { s.connectivity.expressRoute = false; s.connectivity.vpn = false; }],
+    ["single NVA + chain of 4 + VMSS floor 1", s => { s.security.ns.groups = [{ kind: "vm", count: 1 }, { kind: "vm", count: 2 }, { kind: "vm", count: 2 }, { kind: "vmss", min: 1, max: 3 }]; }],
+    ["azfw", s => { s.security.arch = "azfw"; }],
+    ["none", s => { s.security.arch = "none"; }],
+    ["duplicate + too many spokes", s => { s.spokes = Array.from({ length: 420 }, (_, i) => ({ id: i, name: i < 2 ? "dup" : "app" + i, env: "prod", size: "S" })); }],
+    ["auto, empty hub", s => { s.azure.mode = "auto"; Object.keys(s.services).forEach(k => { s.services[k] = false; }); s.security.arch = "none"; s.onprem = []; s.connectivity.expressRoute = s.connectivity.vpn = false; }],
+  ];
+  let total = 0;
+  const orphans = [];
+  cases.forEach(([name, mut]) => {
+    const s = E.defaultState(); mut(s);
+    E.buildPlan(s).msgs.forEach(m => { total++; if (!valid(m.field)) orphans.push(`${name}: "${m.title}" → ${m.field}`); });
+  });
+  ok(orphans.length === 0, `all ${total} findings across ${cases.length} designs carry a known field`, orphans.slice(0, 4).join(" | "));
+
+  const sOn = E.defaultState();
+  sOn.onprem = [{ name: "ok", cidr: "192.168.0.0/16" }, { name: "clash", cidr: "10.4.0.0/16" }];
+  const mOn = E.buildPlan(sOn).msgs.find(m => /overlaps Azure/.test(m.title));
+  ok(mOn && mOn.field === "onprem:1", "an on-prem error names the exact row (onprem:<index>)");
+  const fieldOf = (mut, re) => { const s = E.defaultState(); mut(s); const m = E.buildPlan(s).msgs.find(x => re.test(x.title)); return m && m.field; };
+  ok(fieldOf(s => { s.azure.cidr = "10.10.0.0/20"; }, /too small/) === "az-cidr", "supernet findings → supernet input");
+  ok(fieldOf(s => { s.azure.cidr = "10.10.0.0/16"; }, /Reference layout needs/) === "az-mode", "forced Auto → layout mode");
+  ok(fieldOf(s => {}, /FastPath/) === "conn", "FastPath warning → hybrid connectivity");
+  ok(fieldOf(s => { s.security.ns.groups = [{ kind: "vm", count: 1 }]; }, /Single-instance/) === "security", "single-instance NVA → inspection");
+  ok(fieldOf(s => { s.spokes = [{ id: 1, name: "a", env: "prod", size: "M" }, { id: 2, name: "a", env: "prod", size: "M" }]; }, /Duplicate/) === "spokes", "duplicate spoke names → spokes");
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

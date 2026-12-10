@@ -156,9 +156,11 @@
 
   function buildPlan(state) {
     const msgs = [];
-    const err  = (title, text) => msgs.push({ level: "err",  title, text });
-    const warn = (title, text) => msgs.push({ level: "warn", title, text });
-    const info = (title, text) => msgs.push({ level: "info", title, text });
+    /* optional `field` names the input a finding is about, so a UI can
+       jump to it ("onprem:<row index>", otherwise derived from the title) */
+    const err  = (title, text, field) => msgs.push({ level: "err",  title, text, field });
+    const warn = (title, text, field) => msgs.push({ level: "warn", title, text, field });
+    const info = (title, text, field) => msgs.push({ level: "info", title, text, field });
 
     const plan = { ok: true, msgs, state };
 
@@ -202,16 +204,17 @@
       const name = (o.name || "").trim() || `Site ${i + 1}`;
       if (!(o.cidr || "").trim()) return;
       const p = C.parseCidr(o.cidr);
-      if (!p.ok) { err(`On-prem "${name}" invalid`, p.error); return; }
+      const row = `onprem:${i}`;
+      if (!p.ok) { err(`On-prem "${name}" invalid`, p.error, row); return; }
       const f = C.forbiddenHit(p.base, p.prefix);
-      if (f) { err(`On-prem "${name}" forbidden`, `Overlaps ${f} (Section 2.2).`); return; }
+      if (f) { err(`On-prem "${name}" forbidden`, `Overlaps ${f} (Section 2.2).`, row); return; }
       if (C.overlaps(master.base, master.prefix, p.base, p.prefix)) {
         err(`On-prem "${name}" overlaps Azure`,
-          `${p.normalized} intersects the Azure supernet ${master.normalized}. CAF overlap gate fails, renumber, or NAT that site on the VPN gateway (Section 2.2).`);
+          `${p.normalized} intersects the Azure supernet ${master.normalized}. CAF overlap gate fails, renumber, or NAT that site on the VPN gateway (Section 2.2).`, row);
         return;
       }
       if (!C.isRfc1918(p.base, p.prefix) && !C.isRfc6598(p.base, p.prefix)) {
-        info(`On-prem "${name}" is public space`, "Acceptable only if your organization owns this range.");
+        info(`On-prem "${name}" is public space`, "Acceptable only if your organization owns this range.", row);
       }
       onprem.push({ name, base: p.base, prefix: p.prefix, cidr: p.normalized });
     });
@@ -1476,9 +1479,26 @@
   /* hasErrors: any ERR-level finding. Consumers (UI exports, CLI) must not
      emit artifacts from a plan that carries errors, even when it still
      renders (e.g. allocations that no longer fit the supernet).        */
+  /* which input area a finding belongs to, derived from its title when the
+     call site did not name a field. Ordered: first match wins.           */
+  const FIELD_RULES = [
+    [/Reference layout needs/i, "az-mode"],
+    [/supernet|Forbidden range|RFC 6598|No room for Region 2/i, "az-cidr"],
+    [/On-prem sites overlap/i, "onprem"],
+    [/DNS forwarding|Empty hub/i, "services"],
+    [/gateway|Gateways|FastPath|Route Server|ER advertisement/i, "conn"],
+    [/spoke|pool|peering|Route-table limit|Route tables need/i, "spokes"],
+    [/tier|NVA|chain|Azure Firewall|VMSS|egress|section \/19|architecture/i, "security"],
+  ];
+  function fieldFor(title) {
+    const hit = FIELD_RULES.find(r => r[0].test(title));
+    return hit ? hit[1] : null;
+  }
+
   function buildPlanChecked(state) {
     const plan = buildPlan(state);
     plan.hasErrors = plan.msgs.some(m => m.level === "err");
+    plan.msgs.forEach(m => { if (!m.field) m.field = fieldFor(m.title); });
     return plan;
   }
 
