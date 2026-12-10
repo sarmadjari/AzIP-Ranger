@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#0a0a0a">
 <title>AzIP-Ranger · Azure Landing Zone Network Designer</title>
 <link rel="icon" href="data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'&gt;&lt;rect width='100' height='100' rx='20' fill='%230078d4'/&gt;&lt;circle cx='50' cy='32' r='12' fill='white'/&gt;&lt;circle cx='26' cy='70' r='10' fill='white' opacity='.85'/&gt;&lt;circle cx='74' cy='70' r='10' fill='white' opacity='.85'/&gt;&lt;path d='M50 44v10M50 54L26 60M50 54l24 6' stroke='white' stroke-width='4' fill='none'/&gt;&lt;/svg&gt;">
-<link rel="stylesheet" href="css/styles.css?v=4.0.1">
+<link rel="stylesheet" href="css/styles.css?v=4.1.0">
 </head>
 <body>
 <a class="skip-link" href="#results">Skip to results</a>
@@ -119,12 +119,12 @@
       </div>
     </section>
 
-    <!-- ── STEP 2 · Hub ── -->
+    <!-- ── STEP 2 · Platform landing zone: the hub (Connectivity) and the other platform VNets ── -->
     <section class="step" id="step-hub" data-step="hub">
       <h2 class="step-h">
         <button class="step-head" type="button" id="step-hub-head" aria-expanded="false" aria-controls="step-hub-body">
           <span class="step-num" aria-hidden="true">2</span>
-          <span class="step-title">Hub</span>
+          <span class="step-title">Platform</span>
           <span class="step-sum" id="sum-hub"></span>
           <svg class="chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
@@ -177,7 +177,7 @@
                 <span>Advanced: chains, naming, Azure Firewall chaining</span>
               </button>
 
-              <p class="hint adv">Each tier can hold an <b>ordered chain of NVA groups</b>. Route tables send traffic to the <b>entry</b> group's VIP (.100); every further chained group gets its own /24 subnet (VIP .100 there) and the previous hop's route table forwards to it. Each group SNATs to its forwarding NIC, so every chain segment stays flow-symmetric. Standalone groups (for example an explicit proxy) share the entry subnet on the VIP ladder (.101+). Reorder with ↑↓. The full inventory is in the IP Plan tab.</p>
+              <p class="hint adv">A tier can hold several NVA groups. Groups <b>in the chain</b> are hops, in order: route tables send traffic to <b>hop 1</b> (VIP .100), and every further hop gets its own /24 subnet, fed by the route table of the hop before it. For North-South that order is the <b>outbound</b> path, from the workload side to the Internet side, and only the last hop has a NIC in the Internet-facing subnet. An <b>inbound</b> group sits behind a public load balancer and is not part of the outbound chain. A <b>proxy</b> group is addressed directly by its clients. Each group SNATs to its forwarding NIC. Reorder with ↑↓. The full inventory is in the IP Plan tab.</p>
 
               <div class="tier-row adv" id="azfw-add-block" hidden>
                 <label class="check"><input type="checkbox" id="azfw-add"><span><b>Add Azure Firewall</b> to the <span id="azfw-add-arch">dual</span>-tier design <small>chained inspection, the NVA tiers stay</small></span></label>
@@ -197,6 +197,7 @@
               </div>
 
               <label class="check adv" id="row-azfw-reserve"><input type="checkbox" id="sec-azfw-reserve" checked><span>Reserve <code>AzureFirewallSubnet</code> + management subnet <small>keeps the Azure-native exit ramp open</small></span></label>
+              <label class="check adv" id="row-ns-inbound"><input type="checkbox" id="sec-ns-inbound"><span>Publish Internet inbound through these NVAs <small>public load balancer in front of the Internet-side hop; HTTP(S) applications belong in an Online spoke</small></span></label>
               <label class="check adv" id="row-ew-single"><input type="checkbox" id="sec-ew-single"><span>East-West NVAs single-arm <small>no external NIC: saves a /24 and one NIC per appliance</small></span></label>
               <label class="check adv" id="row-mgmt-oob"><input type="checkbox" id="sec-mgmt-oob"><span>NVA management egress out-of-band <small>not through the NVAs; the subnet then needs a NAT gateway</small></span></label>
             </div>
@@ -221,22 +222,22 @@
         <section class="card" id="card-services">
           <header class="card-head"><h3>Platform landing zone</h3></header>
           <div class="card-body">
-            <p class="hint">CAF gives each platform function its own subscription, and a VNet cannot span subscriptions. The hub is always planned; tick the other platform VNets you need. Each is peered to the hub only.</p>
+            <p class="hint">The CAF platform landing zone is four subscriptions: <b>Connectivity</b>, Identity, Management and Security. <b>Hub</b> means the Connectivity VNet only: gateways, inspection, Bastion and DNS live there. A VNet cannot span subscriptions, so each of the other three gets its own VNet when you tick it, peered to the hub only.</p>
           </div>
           <div class="card-body two-col">
-            <p class="svc-grp">Hub VNet <small>Connectivity subscription · always planned</small></p>
-            <label class="check"><input type="checkbox" id="svc-bastion" checked><span>Azure Bastion <small>/26</small></span></label>
+            <p class="svc-grp">Connectivity · hub VNet <small>always planned</small></p>
+            <label class="check"><input type="checkbox" id="svc-bastion" checked><span>Azure Bastion <small>/26 · reaches every peered VNet</small></span></label>
             <label class="check"><input type="checkbox" id="svc-dns" checked><span>DNS Private Resolver <small>2 × /28</small></span></label>
             <label class="check"><input type="checkbox" id="svc-ddos" checked><span>DDoS Network Protection <small>plan</small></span></label>
 
             <label class="check svc-vnet"><input type="checkbox" id="plat-identity" checked><span>Identity VNet <small>Identity subscription · domain controllers, /24</small></span></label>
 
             <label class="check svc-vnet"><input type="checkbox" id="plat-management" checked><span>Management VNet <small>Management subscription · /23</small></span></label>
-            <label class="check svc-sub"><input type="checkbox" id="svc-mon" checked><span>Monitoring <small>/26</small></span></label>
-            <label class="check svc-sub"><input type="checkbox" id="svc-kv" checked><span>Key Vault PEs <small>/26</small></span></label>
-            <label class="check svc-sub"><input type="checkbox" id="svc-jump" checked><span>Jump Servers <small>/26</small></span></label>
-            <label class="check svc-sub"><input type="checkbox" id="svc-pe" checked><span>Private Endpoints <small>/25</small></span></label>
-            <label class="check svc-sub"><input type="checkbox" id="svc-mgmt" checked><span>Automation, Backup, Update <small>3 × /27</small></span></label>
+            <label class="check svc-sub"><input type="checkbox" id="svc-pe" checked><span>Private endpoints <small>/25 · Key Vault, Azure Monitor, Automation</small></span></label>
+            <label class="check svc-sub"><input type="checkbox" id="svc-mon" checked><span>Monitoring collectors <small>/26</small></span></label>
+            <label class="check svc-sub"><input type="checkbox" id="svc-jump" checked><span>Jump servers <small>/26</small></span></label>
+            <label class="check svc-sub"><input type="checkbox" id="svc-mgmt" checked><span>Automation workers <small>/27</small></span></label>
+            <label class="check svc-sub"><input type="checkbox" id="svc-backup"><span>Backup servers <small>/27 · MABS or DPM only</small></span></label>
 
             <label class="check svc-vnet"><input type="checkbox" id="plat-security"><span>Security VNet <small>Security subscription · tooling and private endpoints, /24</small></span></label>
           </div>
@@ -394,11 +395,11 @@
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <!-- bump ?v= on every release so browsers never serve a stale build -->
-<script src="js/version.js?v=4.0.1"></script>
-<script src="js/config.js?v=4.0.1"></script>
-<script src="js/cidr.js?v=4.0.1"></script>
-<script src="js/engine.js?v=4.0.1"></script>
-<script src="js/export.js?v=4.0.1"></script>
-<script src="js/app.js?v=4.0.1"></script>
+<script src="js/version.js?v=4.1.0"></script>
+<script src="js/config.js?v=4.1.0"></script>
+<script src="js/cidr.js?v=4.1.0"></script>
+<script src="js/engine.js?v=4.1.0"></script>
+<script src="js/export.js?v=4.1.0"></script>
+<script src="js/app.js?v=4.1.0"></script>
 </body>
 </html>

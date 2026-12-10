@@ -445,10 +445,13 @@ html[data-theme="dark"] { --c-ns: #4ca5e8; --c-ew: #b08fe8; --heart: #ff7a9d; }
   display: flex; flex-direction: column; gap: 7px;
 }
 .group-row .tier-head { gap: 6px; }
-.group-row .g-name { flex: 1; min-width: 70px; padding: 5px 8px; font-size: 12px; }
+.group-row .g-name { flex: 1; min-width: 50px; padding: 5px 8px; font-size: 12px; }
 .group-row .icon-btn, .group-row .g-del { min-width: 28px; min-height: 28px; padding: 2px 6px; font-size: 13px; line-height: 1.2; justify-content: center; }
 .group-row .icon-btn:disabled, .group-row .danger-ghost:disabled { opacity: .3; cursor: default; }
 .group-row select.g-count { width: 64px; }
+.group-row select.g-role { flex: none; width: auto; min-height: 26px; padding: 2px 6px; font-size: 12px; }
+.group-row .g-side { flex: 1; min-width: 90px; margin: 0; }
+.group-row .tier-controls .g-del { margin-left: auto; }
 
 /* greyed-out card (e.g. Hybrid Connectivity without on-prem) */
 .card.dimmed .card-body { opacity: .55; }
@@ -869,6 +872,7 @@ details.block > summary .pill { flex: none; }
   /* Bigger touch targets; 16px inputs prevent iOS focus-zoom */
   input[type="text"], input[type="number"], select { font-size: 16px; padding: 9px 11px; }
   .onprem-row input, .spoke-row input, .group-row .g-name, .nva-names input { font-size: 16px; }
+  .group-row select.g-role { min-height: 36px; font-size: 16px; padding: 4px 6px; }
   .btn { padding: 9px 13px; }
   .btn.icon-btn { padding: 9px; }
   .check { padding: 4px 0; }

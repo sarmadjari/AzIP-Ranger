@@ -1,7 +1,7 @@
 # Azure Landing Zone IP Plan – Design Rationale, CAF Alignment & Governance
 
 ## Document Control
-- **Version:** 6.1
+- **Version:** 6.2
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -44,7 +44,7 @@ VNets cannot span subscriptions; peering crosses them. The mapping below follows
 |---|---|
 | **Connectivity subscription** (Platform LZ, Connectivity MG) | The **Hub VNet** (`vnet-hub-<region>`, `10.0.0.0/19`) and everything in it: GatewaySubnet (ER/VPN gateways), Route Server, Azure Firewall subnets, Bastion, NS/EW NVAs + ILBs and the DNS Private Resolver. Always planned. Also the home of the DDoS plan and the Private DNS zones. |
 | **Identity subscription** (Platform LZ) | `vnet-identity-<region>` (`10.1.0.0/24`): the AD DS domain controllers (Subnet-DomainControllers `10.1.0.0/26`), peered to the hub. The ALZ reference implementation gives the identity subscription its own virtual network peered to the hub ([identity and access for landing zones](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/landing-zone/design-area/identity-access-landing-zones)). Optional: clear it when no domain controllers run in Azure (Section 3.3). |
-| **Management subscription** (Platform LZ) | `vnet-management-<region>` (`10.1.2.0/23`): monitoring, Key Vault endpoints, jump servers, automation, backup, update management and the platform private endpoints. The PaaS estate itself (Log Analytics, Automation accounts, Recovery Services vaults, Update Manager) needs no address space; this VNet holds its network touchpoints and the admin hosts. Optional (Section 3.3). |
+| **Management subscription** (Platform LZ) | `vnet-management-<region>` (`10.1.2.0/23`): the platform private endpoints (Key Vault, Azure Monitor private link, Automation), monitoring collectors, jump servers and automation workers; backup servers on request. The PaaS estate itself (Log Analytics, Automation accounts, Recovery Services vaults, Update Manager) needs no address space and gets no subnet; this VNet holds its network touchpoints and the admin hosts. Optional (Section 3.3). |
 | **Corp management group** (Application LZs) | Every Prod/Dev/Test **spoke VNet** in this plan: internal-facing, hub-routed, no direct Internet exposure. One application landing zone (subscription) per workload **per environment**, vended with a spoke from the Section 4 pools. |
 | **Online management group** (Application LZs) | Public-facing workloads. Pattern: an Online spoke peers to the hub like any Corp spoke for east-west/egress, but its **inbound** L7 path is its own **Application Gateway (with WAF) deployed inside the spoke**: per CAF, L7 inbound NVAs are *not* shared hub services (Section 5 inbound note). Azure Front Door fronts multi-region/global entry. |
 | **Security subscription** (Platform LZ) | Microsoft Sentinel, Defender for Cloud and security tooling. They need no address space, so **no VNet is planned by default**. Select `vnet-security-<region>` (`10.1.4.0/24`) when the security team runs its own log collectors, scanners or private endpoints (Section 3.3). |
@@ -198,7 +198,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    A["Spoke A VM<br/>10.4.0.x"] -->|"UDR: 10.4.0.0/14<br/>→ 10.0.5.100"| ILB["ILB-EW-Outbound<br/>10.0.5.100"]
+    A["Spoke A VM<br/>10.4.0.x"] -->|"UDR: 10.4.0.0/14<br/>→ 10.0.5.100"| ILB["ILB-EW-Inspection<br/>10.0.5.100"]
     ILB --> NVA["EW NVA<br/>SNAT to 10.0.5.x"]
     NVA -->|"VNet peering<br/>(system routes)"| B["Spoke B VM<br/>10.4.4.x"]
     B -.->|"Return path: replies to 10.0.5.x<br/>peering system route<br/>(no spoke route covers the hub)"| NVA
@@ -211,7 +211,7 @@ flowchart LR
 ```mermaid
 flowchart LR
     OP["On-Premises<br/>192.168.x.x"] -->|"ExpressRoute / VPN"| GW["VPN/ER GW<br/>GatewaySubnet"]
-    GW -->|"RT-GatewaySubnet<br/>exact spoke prefix, e.g. 10.4.0.0/22<br/>→ 10.0.5.100"| ILB["ILB-EW-Outbound<br/>10.0.5.100"]
+    GW -->|"RT-GatewaySubnet<br/>exact spoke prefix, e.g. 10.4.0.0/22<br/>→ 10.0.5.100"| ILB["ILB-EW-Inspection<br/>10.0.5.100"]
     ILB -->|"HA Ports"| NVA["EW NVA<br/>Inspect + SNAT"]
     NVA -->|"VNet peering<br/>(system routes)"| VM["Spoke VM<br/>10.4.x.x"]
 ```
@@ -223,7 +223,7 @@ flowchart LR
 ```mermaid
 flowchart LR
     DC["Domain controller<br/>10.1.0.x (vnet-identity)"] -->|"UDR: To-Spokes<br/>10.4.0.0/14 → 10.0.5.100"| RT["RT-Platform-Identity"]
-    RT --> ILB["ILB-EW-Outbound<br/>10.0.5.100"]
+    RT --> ILB["ILB-EW-Inspection<br/>10.0.5.100"]
     ILB -->|"EW NVA inspection"| VM["Spoke VM<br/>10.4.x.x"]
 ```
 

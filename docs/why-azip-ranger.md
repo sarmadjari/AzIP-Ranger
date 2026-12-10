@@ -40,7 +40,7 @@ services, and a free-form spoke list) it generates:
 | **Hub VNet & subnets** | Connectivity / Shared-Services / Management sections, every subnet sized and placed, CAF-named. |
 | **NVA tiers & ILBs** | VM or VMSS groups, VIP ladder (`.100`/`.101`…), static NIC ranges (`.4`–`.99`), chained groups + Azure Firewall slots. |
 | **Route tables (RTs)** | Every RT with exact-prefix routes, BGP-propagation flag, and an inline note explaining the intent. |
-| **NSGs** | Per-subnet rule sets (Bastion, AD, Key Vault PE, spoke tiers, chain segments) with priorities and rationale. |
+| **NSGs** | Per-subnet rule sets (Bastion, AD, private endpoints, spoke tiers, chain segments) with priorities and rationale. |
 | **Peering, DNS, capacity** | Hub↔spoke flag tables, Private DNS/Resolver guidance, and live capacity guardrails. |
 | **Exports** | Markdown report, CSV (subnets / routes / NSGs), and a reload-able JSON design. |
 

@@ -22,7 +22,8 @@
 * **CAF-style Naming**: Spoke VNets, subnets, NSGs, route tables and chain load balancers use CAF abbreviations (`vnet-`, `snet-`, `nsg-`, `rt-`, `lbi-`, `vmss-`). Hub and platform objects use them too in new designs (`rt-gateway-subnet-<region>`, `nsg-bastion-<region>`, `lbi-ns-outbound-<region>`, `snet-ns-internal`); a design saved earlier keeps its descriptive names (`RT-GatewaySubnet`, `NSG-Bastion`). Azure-mandated subnet names never change.
 * **CAF Platform Landing Zone**: The hub (Connectivity) holds gateways, firewall or NVAs, Bastion and DNS only. Identity, Management and Security each get their own VNet, optional and predefined, peered to the hub, so spoke route tables need no hub routes. The IP Plan tab lists every part of the landing zone with its VNet.
 * **Azure-native by default**: New designs start with Azure Firewall. NVA tiers stay one click away, with options for single-arm East-West appliances, out-of-band management egress and a hub that declares only the address space it uses.
-* **Guided Inputs**: Three steps (Network, Hub, Workloads). Advanced options such as NVA chains stay out of the way until needed. One status chip lists every finding and jumps to the input it is about; each spoke shows its address range and name as you type. Destructive actions (remove, reset, load) offer Undo.
+* **Inbound and outbound, planned apart**: North-South groups are numbered hops of the outbound path, workload side first. Internet inbound is its own path: an Application Gateway in an Online spoke, or a public load balancer in front of the Internet-side hop or of a dedicated inbound group. Nothing is published through the hub unless you say so.
+* **Guided Inputs**: Three steps (Network, Platform, Workloads). Advanced options such as NVA chains stay out of the way until needed. One status chip lists every finding and jumps to the input it is about; each spoke shows its address range and name as you type. Destructive actions (remove, reset, load) offer Undo.
 * **Visual Topology**: See your design live with an interactive SVG diagram that shows traffic flow, routing paths, and spoke details.
 * **Export Options**: Save your work as JSON, download a Markdown report, or grab CSVs for subnets, route tables, and NSG rules.
 
@@ -52,7 +53,7 @@ AzIP-Ranger/
 ├── .github/workflows/tests.yml   # CI: runs the tests and the version-sync check
 └── docs/
     ├── why-azip-ranger.md                         # Plain-language value companion (start here)
-    ├── azure-landing-zone-ip-plan.md              # IP Plan, reference: addresses, routes, NSGs, limits (v6.1)
+    ├── azure-landing-zone-ip-plan.md              # IP Plan, reference: addresses, routes, NSGs, limits (v6.2)
     ├── azure-landing-zone-ip-plan-rationale.md    # IP Plan, rationale: CAF/ALZ alignment, deviations, guardrails, flows
     ├── azure-landing-zone-ip-plan-runbook.md      # IP Plan, runbook: implementation checklist & troubleshooting
     ├── azure-landing-zone-network-design-guide.md # Design principles & golden rules (v1.3)

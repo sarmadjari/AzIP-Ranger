@@ -33,7 +33,9 @@
       ["Layout mode", s.mode === "reference" ? `v${V.ipPlan} reference (/13 regional template)` : "Auto right-size"],
       ["Platform VNets", (plan.platformVnets || []).map(v => v.name).join(", ") || "none (hub only)"],
       ["Architecture", s.arch],
-      ["Names", s.naming === "caf" ? "CAF abbreviations for hub objects (rt-, nsg-, snet-, lbi-)" : "Descriptive hub names (RT-, NSG-, Subnet-, ILB-)"],
+      ["Names", s.naming === "caf" ? "CAF abbreviations for hub objects (rt-, nsg-, snet-, lbi-, lbe-)" : "Descriptive hub names (RT-, NSG-, Subnet-, ILB-, ELB-)"],
+      ["Internet inbound", s.inbound ? (s.inbound.lb ? `through ${s.inbound.lb} to ${s.inbound.groups.join(", ")}` : "through the Azure Firewall public IP (DNAT)")
+        : s.onlineSpokes ? "only through the Application Gateway of each Online spoke" : "none planned"],
       ["Options", [s.hubTight && "hub declares only the space in use", s.ewSingleArm && "East-West NVAs single-arm", s.mgmtOob && "NVA management egress out-of-band"].filter(Boolean).join("; ") || "-"],
       ["Hybrid connectivity", s.hybrid],
       ["On-prem prefixes", plan.onprem.map(o => `${o.name}: ${o.cidr}`).join("; ") || "-"],
@@ -54,6 +56,10 @@
     lines.push(`Address prefixes: ${plan.hub.prefixes.map(p => `\`${p}\``).join(" + ")}\n`);
     lines.push(mdTable(["Subnet", "CIDR", "Usable", "Purpose", "Route Table", "NSG", "Status"],
       plan.hub.subnets.map(x => [x.name, x.cidr, x.reserved ? "-" : fmt(x.usable), x.purpose, x.rt, x.nsg, x.reserved ? "Reserved" : "Active"])));
+    if ((plan.publicLbs || []).length) {
+      lines.push(`### Public Load Balancer (Standard SKU, one rule per published port)\n`);
+      lines.push(mdTable(["Load balancer", "Frontend", "Subnet", "Backend pool", "Purpose"], plan.publicLbs.map(l => [l.name, l.frontend, l.subnet, l.pool, l.purpose])));
+    }
     if (plan.ilbs.length) {
       lines.push(`### Internal Load Balancers (Standard SKU, HA Ports, Floating IP)\n`);
       lines.push(mdTable(["ILB", "VIP", "Subnet", "Backend pool", "Purpose"], plan.ilbs.map(l => [l.name, l.vip, l.subnet, l.pool, l.purpose])));
@@ -61,16 +67,22 @@
     if (plan.nva && plan.nva.tiers.length) {
       lines.push(`### NVA Inventory\n`);
       plan.nva.tiers.forEach(t => {
-        if (t.groups.length > 1) {
-          lines.push(`**${t.label} tier chain**: ${t.groups.map((g, i) => `${i + 1}. ${g.display} (${g.hop.ip})`).join(" → ")}, workload route tables target only the entry hop; each segment's OWN subnet route table steers inspected traffic to the next hop (fabric-routed UDR cascade, Section 19), and every group SNATs to its forwarding NIC.\n`);
+        const chainG = t.groups.filter(g => !g.standalone);
+        if (chainG.length > 1) {
+          lines.push(`**${t.label} tier chain** (${t.key === "ew" ? "inspection" : "outbound"} order): ${chainG.map(g => `${g.display} (${g.hop.ip})`).join(" → ")}, workload route tables target only hop 1; each hop's OWN subnet route table steers inspected traffic to the next hop (fabric-routed UDR cascade, Section 19), and every group SNATs to its forwarding NIC.\n`);
         }
-        t.groups.forEach((g, gi) => {
-          const pos = t.groups.length > 1 ? ` (chain ${gi === 0 ? "entry" : "hop " + (gi + 1)})` : "";
-          const extS = g.extSubnet || t.extSubnet, intS = g.intSubnet || t.intSubnet;
+        if (t.inbound) {
+          lines.push(`**${t.label} tier inbound**: ${t.inbound.lb ? `Internet → ${t.inbound.lb} → ${t.inbound.groups.join(", ")} (DNAT and SNAT) → workload` : "Internet → Azure Firewall public IP (DNAT) → workload"}. HTTP(S) applications are published through an Application Gateway in an Online spoke instead (Section 5).\n`);
+        }
+        t.groups.forEach((g) => {
+          const pos = g.role === "inbound" ? " (inbound only)" : g.role === "proxy" ? " (outside the chain)" : chainG.length > 1 ? ` (hop ${g.chainIdx} of ${chainG.length})` : "";
+          const intS = g.intSubnet || t.intSubnet;
+          const extS = g.extSubnet || "no external NIC";
+          const behind = g.inbound ? `behind ${g.plbName} (public)` : `behind ${g.ilbName} (VIP ${g.hop.ip})`;
           if (g.vmss) {
-            lines.push(`**${g.display}, ${t.label}${pos}**: VMSS Flex (${g.vmssName}), autoscale ${g.scale.min}–${g.scale.max} behind ${g.ilbName} (VIP ${g.hop.ip}). Instance NICs are dynamic in ${extS} / ${intS}.\n`);
+            lines.push(`**${g.display}, ${t.label}${pos}**: VMSS Flex (${g.vmssName}), autoscale ${g.scale.min}–${g.scale.max} ${behind}. Instance NICs are dynamic in ${extS} / ${intS}.\n`);
           } else {
-            lines.push(`**${g.display}, ${t.label}${pos}**: ${g.count}× ${g.ha ? `active-active behind ${g.ilbName} (VIP ${g.hop.ip})` : "single instance (next hop = NIC IP)"}\n`);
+            lines.push(`**${g.display}, ${t.label}${pos}**: ${g.count}× ${g.ha ? `active-active ${behind}` : g.inbound ? `single instance ${behind}` : "single instance (next hop = NIC IP)"}\n`);
             lines.push(mdTable(["NVA", "External NIC", "Internal NIC", "Mgmt NIC", "Loopback VIP"],
               g.instances.map(x => [x.name, x.ext ? `${x.ext} (${g.extName || extS})` : "none (single-arm)", `${x.int} (${g.intName || intS})`, x.mgmt || "-", x.loopbacks.join(", ") || "-"])));
           }
