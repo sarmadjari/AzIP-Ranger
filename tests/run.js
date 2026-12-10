@@ -1127,6 +1127,23 @@ section("Scenario 13, defaults and options (app 3.1)");
     const userNamed = mk(st => { st.security.arch = "dual"; st.security.ns.groups[0].name = "RT-Core"; st.spokes[0].name = "NSG-Team"; }).p;
     ok(userNamed.nva.tiers[0].groups[0].display === "RT-Core" && userNamed.pools.flatMap(x => x.allocs)[0].label === "NSG-Team", "names typed by the user are left alone");
     ok(p.msgs.every(m => m.field), "findings still map to an input after renaming");
+    /* only object names are renamed: prose that merely starts like a name stays as written */
+    {
+      const azfw = mk().p, snat = azfw.msgs.find(m => /east-west SNAT/.test(m.title));
+      ok(snat && !/\blbi-/.test(snat.text) && /load-balancer symmetry/.test(snat.text), "the Azure Firewall SNAT finding reads as prose under CAF naming", snat && snat.text.slice(0, 90));
+      const kinds = { rt: "routeTables", nsg: "nsgs", lbi: "ilbs" };
+      const stray = [];
+      [mk().p, p, mk(st => { st.security.arch = "single"; }).p, mk(st => { st.security.arch = "dual"; st.security.ew.groups = [{ kind: "vm", count: 2 }, { kind: "vm", count: 2 }]; st.platform.security = true; }).p].forEach(q => {
+        const text = allStrings(q);
+        /* every regional CAF name in the plan must be built from a known descriptive name */
+        (text.match(/\b(?:rt|nsg|lbi)-[a-z0-9-]+-westeurope\b/g) || []).forEach(t => {
+          const known = /^(rt-(gateway-subnet|spoke-|ns-|ew-|fw-|nva-mgmt|azure-firewall-subnet|identity|management|security)|nsg-(bastion|ns-|ew-|fw-|shared-services|jump-servers|management|nva-mgmt|security|web-|app-|data-|appgw-|workload-|pe-)|lbi-(ns|ew|fw)-)/.test(t) ||
+            /^(rt|nsg)-[a-z0-9]+-(prod|dev|test)-westeurope$/.test(t) || /^rt-appgw-/.test(t);
+          if (!known && !stray.includes(t)) stray.push(t);
+        });
+      });
+      ok(stray.length === 0, "no CAF-style name appears that is not a real object name", stray.slice(0, 5));
+    }
   }
 
   /* ── single-arm East-West ── */
