@@ -7,9 +7,11 @@ const fs = require("fs");
 const path = require("path");
 const C = require("../js/cidr.js");
 const E6 = require("../js/engine.js");
-/* Scenarios 1-11 pin the 5.x ("classic") hub layout and prove it is unchanged.
-   Scenario 12 covers the 6.0 default: connectivity-only hub + platform VNets.    */
-const E = Object.assign({}, E6, { defaultState: () => { const s = E6.defaultState(); s.azure.layout = "classic"; return s; } });
+const E = Object.assign({}, E6, { defaultState: () => { const s = E6.defaultState(); s.azure.naming = "legacy"; s.security.arch = "dual"; return s; } });
+/* 3.1 changed the defaults of NEW designs (Azure Firewall, CAF names). Scenarios 1-12 keep
+   the dual-NVA architecture and the descriptive names they were written for; scenario 13
+   covers the new defaults and the 3.1 options.                                          */
+const pre31 = (s) => { s.azure.naming = "legacy"; s.security.arch = "dual"; return s; };
 const X = require("../js/export.js");
 
 let pass = 0, fail = 0;
@@ -53,7 +55,7 @@ const sub = (n) => p1.hub.subnets.find(s => s.name === n);
 /* anchors preserved */
 ok(sub("GatewaySubnet").cidr === "10.0.0.0/26" && sub("AzureBastionSubnet").cidr === "10.0.1.0/26" &&
    sub("Subnet-NS-Internal").cidr === "10.0.3.0/24" && sub("Subnet-EW-Internal").cidr === "10.0.5.0/24" &&
-   sub("Subnet-NVA-Management").cidr === "10.0.7.0/24" && sub("Subnet-PrivateEndpoints-Hub").cidr === "10.0.8.0/24",
+   sub("Subnet-NVA-Management").cidr === "10.0.7.0/24" && sub("Subnet-DNS-Inbound").cidr === "10.0.1.64/28" && !sub("Subnet-PrivateEndpoints-Hub"),
    "baseline subnet anchors unchanged");
 ok(p1.ilbs.find(l => l.name === "ILB-NS-Outbound").vip === "10.0.3.100" &&
    p1.ilbs.find(l => l.name === "ILB-EW-Outbound").vip === "10.0.5.100", "entry VIP anchors unchanged (.100)");
@@ -62,8 +64,8 @@ ok(p1.azfw && p1.azfw.ip === "10.0.0.132", "Azure Firewall private IP = first us
 /* chain segments have their own subnets + VIPs */
 ok(sub("Subnet-NS-Internal-2") && sub("Subnet-NS-Internal-4") && sub("Subnet-EW-Internal-3") && sub("Subnet-EW-Forward"),
    "chain-segment + forward subnets exist");
-ok(sub("Subnet-NS-Internal-2").cidr === "10.0.9.0/24", "chain subnets appended after the anchors (10.0.9.0+)");
-ok(p1.ilbs.find(l => l.name === "lbi-ew-ew2").vip === "10.0.12.100", "chain group VIP = .100 of its OWN subnet");
+ok(sub("Subnet-NS-Internal-2").cidr === "10.0.8.0/24", "chain subnets appended after the anchors (10.0.8.0+)");
+ok(p1.ilbs.find(l => l.name === "lbi-ew-ew2").vip === "10.0.11.100", "chain group VIP = .100 of its OWN subnet");
 const ewT = p1.nva.tiers.find(t => t.key === "ew");
 ok(new Set(ewT.groups.map(g => g.intSubnet)).size === 3, "each chained EW group in a distinct internal subnet");
 
@@ -71,16 +73,13 @@ ok(new Set(ewT.groups.map(g => g.intSubnet)).size === 3, "each chained EW group 
 const spokeRt = rt("RT-Spoke-Workloads");
 const hasRoute = (table, prefix, viaContains) => table.routes.some(r =>
   r.prefix === prefix && (!viaContains || String(r.nextHop).includes(viaContains) || (viaContains === "direct" && r.type === "Virtual Network")));
-ok(hasRoute(spokeRt, "10.0.0.0/19", "10.0.5.100") && hasRoute(spokeRt, "10.0.32.0/19", "10.0.5.100") &&
-   hasRoute(spokeRt, "10.0.64.0/19", "10.0.5.100"), "spoke To-Hub uses the hub's EXACT /19 prefixes (ties beat peering)");
-ok(hasRoute(spokeRt, "10.0.0.0/16", "10.0.5.100"), "inspected /16 black-hole kept for unassigned hub space");
-ok(hasRoute(spokeRt, "10.0.1.0/26", "direct"), "To-Bastion-Direct exempts Bastion returns from inspection");
-["10.0.5.0/24", "10.0.12.0/24", "10.0.13.0/24", "10.0.3.0/24", "10.0.9.0/24", "10.0.10.0/24", "10.0.11.0/24"].forEach(cidr =>
-  ok(hasRoute(spokeRt, cidr, "direct"), `direct-return route for NVA subnet ${cidr}`));
+ok(hasRoute(spokeRt, "10.1.0.0/24", "10.0.5.100") && hasRoute(spokeRt, "10.1.2.0/23", "10.0.5.100"), "spoke reaches the platform VNets (exact prefixes) through the East-West entry");
+ok(!spokeRt.routes.some(r => /^To-Hub|Direct/.test(r.name)) && !spokeRt.routes.some(r => /^10\.0\./.test(r.prefix)), "spoke table carries no hub route and no direct-return exemption");
+ok(p1.msgs.some(m => m.level === "warn" && /Platform services now have their own VNets/.test(m.title)), "a design saved with hub-hosted services is flagged: its platform addresses changed");
 
 /* hub-side per-spoke exact routes */
 const spokeCidrs = p1.pools.flatMap(p => p.allocs).map(a => a.cidr);
-["RT-GatewaySubnet", "RT-Platform-Workloads", "RT-Management", "RT-NVA-Mgmt", "RT-NS-External", "RT-AzureFirewallSubnet"].forEach(n => {
+["RT-GatewaySubnet", "RT-NVA-Mgmt", "RT-NS-External", "RT-AzureFirewallSubnet"].forEach(n => {
   const t = rt(n);
   ok(t && spokeCidrs.every(cs => t.routes.some(r => r.prefix === cs)), `${n} has one EXACT-prefix route per spoke`);
   ok(t && !t.routes.some(r => r.prefix === "10.4.0.0/14"), `${n} carries no /14 summary (would lose to peering routes)`);
@@ -91,14 +90,14 @@ ok(!rt("RT-NS-Internal").routes.some(r => spokeCidrs.includes(r.prefix) || r.pre
    "RT-NS-Internal has no To-Spokes route (one-sided EW flows eliminated)");
 
 /* cascade wiring incl. the firewall slot */
-ok(hasRoute(rt("RT-NS-Internal"), "0.0.0.0/0", "10.0.9.100"), "NS segment 1 → ns2");
-ok(hasRoute(rt("RT-NS-Internal-3"), "0.0.0.0/0", "10.0.11.100"), "NS segment 3 → ns4");
+ok(hasRoute(rt("RT-NS-Internal"), "0.0.0.0/0", "10.0.8.100"), "NS segment 1 → ns2");
+ok(hasRoute(rt("RT-NS-Internal-3"), "0.0.0.0/0", "10.0.10.100"), "NS segment 3 → ns4");
 ok(rt("RT-NS-Internal-4").routes.length === 0 && rt("RT-NS-Internal-4").bgp === "Disabled",
    "NS last segment: empty RT (egress via external NICs), BGP off");
-ok(rt("RT-EW-Forward") && spokeCidrs.every(cs => hasRoute(rt("RT-EW-Forward"), cs, "10.0.12.100")),
+ok(rt("RT-EW-Forward") && spokeCidrs.every(cs => hasRoute(rt("RT-EW-Forward"), cs, "10.0.11.100")),
    "EW group 1 forwards from its forward subnet → ew2");
 ok(spokeCidrs.every(cs => hasRoute(rt("RT-EW-Internal-2"), cs, "10.0.0.132")), "EW segment 2 → Azure Firewall (hop 3)");
-ok(spokeCidrs.every(cs => hasRoute(rt("RT-AzureFirewallSubnet"), cs, "10.0.13.100")), "Azure Firewall → ew3 (hop 4)");
+ok(spokeCidrs.every(cs => hasRoute(rt("RT-AzureFirewallSubnet"), cs, "10.0.12.100")), "Azure Firewall → ew3 (hop 4)");
 ok(rt("RT-EW-Internal-3").bgp === "Enabled" && hasRoute(rt("RT-EW-Internal-3"), "10.0.0.0/16", "direct"),
    "EW last segment delivers via Virtual Network, BGP on");
 ok(rt("RT-EW-Internal").bgp === "Enabled" && hasRoute(rt("RT-EW-Internal"), "10.4.0.0/14", "direct"),
@@ -108,14 +107,14 @@ ok(p1.msgs.some(m => m.level === "warn" && /chain depth/.test(m.title)), "depth 
 /* ── effective-route simulation of the deployed design ── */
 section("Scenario 1, effective-route simulation (LPM + source priority)");
 const hubPeerings = spokeCidrs.map(cs => ({ prefix: cs, src: "SYS", via: "peering" }));
-const hubOwn = ["10.0.0.0/19", "10.0.32.0/19", "10.0.64.0/19"].map(cp => ({ prefix: cp, src: "SYS", via: "intra-vnet" }));
-const spokePeer = ["10.0.0.0/19", "10.0.32.0/19", "10.0.64.0/19"].map(cp => ({ prefix: cp, src: "SYS", via: "peering" }));
+const hubOwn = ["10.0.0.0/19"].map(cp => ({ prefix: cp, src: "SYS", via: "intra-vnet" }));
+const spokePeer = ["10.0.0.0/19"].map(cp => ({ prefix: cp, src: "SYS", via: "peering" }));
 
 const spokeEff = [{ prefix: "10.4.0.0/22", src: "SYS", via: "intra-vnet" }, ...spokePeer, ...udrs(spokeRt)];
-ok(lpm(spokeEff, "10.0.33.10").via === "10.0.5.100", "spoke→DC now inspected (was: peering bypass)");
-ok(lpm(spokeEff, "10.0.8.10").via === "10.0.5.100", "spoke→hub PE now inspected + SNAT'd (was: denied at PE NSG)");
-ok(lpm(spokeEff, "10.0.1.5").via === "direct", "spoke→Bastion returns stay direct (symmetric)");
-ok(lpm(spokeEff, "10.0.13.4").via === "direct", "spoke→EW SNAT NIC direct (return path)");
+ok(lpm(spokeEff, "10.1.0.4").via === "10.0.5.100", "spoke→domain controller (identity VNet) inspected");
+ok(lpm(spokeEff, "10.1.2.10").via === "10.0.5.100", "spoke→platform private endpoints inspected + SNAT'd");
+ok(lpm(spokeEff, "10.0.1.5").via === "peering", "spoke→Bastion returns stay direct over peering (symmetric)");
+ok(lpm(spokeEff, "10.0.12.4").via === "peering" && lpm(spokeEff, "10.0.1.68").via === "peering", "spoke→EW SNAT NIC and spoke→DNS endpoint direct over peering");
 ok(lpm(spokeEff, "10.4.0.77").via === "intra-vnet", "intra-spoke stays on the VNet system route");
 ok(lpm(spokeEff, "10.4.4.10").via === "10.0.5.100", "spoke→spoke inspected");
 ok(lpm(spokeEff, "8.8.8.8").via === "10.0.3.100", "spoke→internet → NS chain entry");
@@ -123,11 +122,11 @@ ok(lpm(spokeEff, "192.168.1.10").via === "10.0.5.100", "spoke→on-prem → EW c
 
 const gwEff = [...hubOwn, ...hubPeerings, ...udrs(rt("RT-GatewaySubnet")), { prefix: "192.168.0.0/16", src: "BGP", via: "gateway" }];
 ok(lpm(gwEff, "10.4.0.10").via === "10.0.5.100", "on-prem→spoke now inspected (was: peering bypass + stateful drop on return)");
-ok(lpm(gwEff, "10.0.33.10").via === "10.0.5.100", "on-prem→shared services inspected (unchanged)");
-const platEff = [...hubOwn, ...hubPeerings, ...udrs(rt("RT-Platform-Workloads"))];
+ok(lpm(gwEff, "10.1.0.4").via === "10.0.5.100" && lpm(gwEff, "10.1.3.4").via === "10.0.5.100", "on-prem→platform VNets inspected");
+const platEff = [{ prefix: "10.1.0.0/24", src: "SYS", via: "intra-vnet" }, ...spokePeer, ...udrs(rt("RT-Platform-Identity"))];
 ok(lpm(platEff, "10.4.0.10").via === "10.0.5.100", "platform→spoke now inspected, symmetric with spoke→platform");
 const fwEff = [...hubOwn, ...hubPeerings, ...udrs(rt("RT-AzureFirewallSubnet"))];
-ok(lpm(fwEff, "10.4.0.10").via === "10.0.13.100", "firewall→spoke continues the chain to ew3 (was: peering bypass)");
+ok(lpm(fwEff, "10.4.0.10").via === "10.0.12.100", "firewall→spoke continues the chain to ew3 (was: peering bypass)");
 const ew2Eff = [...hubOwn, ...hubPeerings, ...udrs(rt("RT-EW-Internal-2"))];
 ok(lpm(ew2Eff, "10.4.4.10").via === "10.0.0.132", "ew2→spokeB forwards to the firewall");
 ok(lpm(ew2Eff, "10.0.5.4").via === "intra-vnet", "ew2 returns to the previous segment ride system routes");
@@ -136,22 +135,22 @@ ok(lpm(ew2Eff, "10.0.5.4").via === "intra-vnet", "ew2 returns to the previous se
 section("Scenario 1, NSG fixes");
 const pe = nsg("NSG-PrivateEndpoints");
 ok(pe.rules.some(r => r.name === "AllowFromOwnSpoke" && r.prio === 90), "per-spoke PE NSG allows the spoke's own workloads");
-ok(pe.rules.some(r => r.name === "AllowFromInspection-SNAT" && r.src === "10.0.13.0/24"),
+ok(pe.rules.some(r => r.name === "AllowFromInspection-SNAT" && r.src === "10.0.12.0/24"),
    "PE SNAT rule tracks the LAST EW chain segment", JSON.stringify(pe.rules.find(r => r.prio === 100)));
 const ss = nsg("NSG-SharedServices");
-ok(ss.rules.some(r => r.name === "AllowKeyVaultPE" && r.dst === "10.0.35.0/24" && r.src.includes("10.0.13.0/24")),
+ok(ss.rules.some(r => r.name === "AllowKeyVaultPE" && r.dst === "10.1.2.192/26" && r.src.includes("10.0.12.0/24")),
    "Key Vault PE subnet reachable (post-SNAT + intra-hub sources)");
 const nsInt = nsg("NSG-NS-Internal");
 ok(nsInt.rules.some(r => r.name === "AllowFromChainSegments"), "NS chain hop-to-hop traffic allowed");
-ok(nsInt.rules.find(r => r.name === "AllowFromChainSegments").src.includes("10.0.9.0/24"), "chain rule covers segment subnets");
+ok(nsInt.rules.find(r => r.name === "AllowFromChainSegments").src.includes("10.0.8.0/24"), "chain rule covers segment subnets");
 const ewInt = nsg("NSG-EW-Internal");
 ok(ewInt.rules.some(r => r.name === "AllowFromChainSegments") && ewInt.rules.some(r => r.name === "AllowFromAzureFirewall"),
    "EW chain segments + firewall sources allowed");
 ok(ewInt.appliesTo.includes("Subnet-EW-Internal-3") && ewInt.appliesTo.includes("Subnet-EW-Forward"),
    "NSG-EW-Internal covers all EW chain subnets");
 ok(!nsg("NSG-Spoke-App").rules.some(r => r.name === "AllowFromDataTier"), "no dead data→app 1433 rule");
-ok(nsg("NSG-Management").rules.find(r => r.name === "AllowFromPlatform").src === p1.hub.prefixes.join(", "),
-   "NSG-Management scoped to declared hub prefixes");
+ok(nsg("NSG-Management").rules.find(r => r.name === "AllowFromPlatform").src === [...p1.hub.prefixes, ...p1.platformVnets.map(v => v.cidr)].join(", "),
+   "NSG-Management scoped to the declared prefixes of the hub and the platform VNets");
 const bast = nsg("NSG-Bastion");
 ok(["AllowBastionHostCommunication", "AllowSshRdpOutbound", "AllowBastionCommunication", "AllowHttpOutbound"]
    .every(n => bast.rules.find(r => r.name === n).proto === "Any"), "Bastion protocol split matches the MS summary table");
@@ -174,7 +173,7 @@ ok(p1.hub.subnets.filter(s => s.section === "conn").every(s => {
 
 /* exporter consistency */
 const md = X.buildMarkdown(p1, st1, "2026-06-12");
-ok(md.includes("RT-EW-Internal-2") && md.includes("AllowKeyVaultPE") && md.includes("To-Bastion-Direct"),
+ok(md.includes("RT-EW-Internal-2") && md.includes("AllowKeyVaultPE") && md.includes("To-identity-westeurope"),
    "markdown export carries the fixes");
 const csv = X.csvAll(p1);
 ok(csv.includes("Subnet-EW-Forward") && csv.split("\r\n").some(l => l.includes("reserved") && l.includes("Reserved")),
@@ -189,7 +188,7 @@ ok(p2.ok, "default plan builds");
 ok(!p2.hub.subnets.some(s => /Internal-\d|Forward/.test(s.name)), "no chain subnets for single-group tiers");
 ok(rt2("RT-EW-Internal").bgp === "Enabled" && rt2("RT-EW-Internal").routes.length === 2, "RT-EW-Internal identical to reference layout");
 ok(rt2("RT-NS-Internal").routes.length === 0, "RT-NS-Internal empty (no To-Spokes route)");
-ok(rt2("RT-Spoke-Workloads").routes.some(r => r.prefix === "10.0.32.0/19"), "spoke To-Hub /19s present");
+ok(rt2("RT-Spoke-Workloads").routes.map(r => r.name).join() === "To-Internet,To-identity-westeurope,To-management-westeurope,To-OtherSpokes,To-OnPremises", "spoke table: Internet, platform VNets, other spokes, on-premises");
 ok(p2.ilbs.length === 2 && p2.ilbs.every(l => /\.100$/.test(l.vip)), "two ILBs at .100, reference-layout parity");
 ok(rt2("RT-GatewaySubnet").routes.filter(r => r.name.startsWith("To-")).some(r => r.prefix === "10.4.0.0/22"),
    "gateway per-spoke routes in default scenario");
@@ -209,7 +208,7 @@ const solo = ewT3.groups.find(g => g.standalone);
 const g1 = ewT3.groups.find(g => g.chainIdx === 1);
 ok(solo.intSubnet === g1.intSubnet && solo.vip !== g1.vip, "standalone shares group 1's subnet on the VIP ladder");
 const spokeRt3 = p3.routeTables.find(r => r.name === "RT-Spoke-Workloads");
-ok(spokeRt3.routes.some(r => r.prefix === p3.hub.prefixes[0]), "auto mode: To-Hub matches the declared hub prefix exactly");
+ok(!spokeRt3.routes.some(r => r.prefix === p3.hub.prefixes[0] || /^To-Hub/.test(r.name)), "auto mode: the spoke table carries no hub route");
 
 /* ════════ scenario 3b: every architecture path builds cleanly ════════ */
 section("Scenario 3b, architecture matrix smoke tests");
@@ -232,8 +231,8 @@ variants.forEach(([name, mut]) => {
     ok(p.ok && !p.msgs.some(m => m.level === "err"), `${name}: builds without errors`);
     if (p.ok && p.routeTables.length && s.security.arch !== "none") {
       const sr = p.routeTables.find(r => r.name === "RT-Spoke-Workloads");
-      ok(sr && p.hub.prefixes.every(hp => sr.routes.some(r2 => r2.prefix === hp)),
-        `${name}: spoke RT carries the declared hub prefixes`);
+      ok(sr && !p.hub.prefixes.some(hp => sr.routes.some(r2 => r2.prefix === hp)) && p.platformVnets.every(v => sr.routes.some(r2 => r2.prefix === v.cidr)),
+        `${name}: spoke RT targets each platform VNet exactly and never the hub`);
     }
   } catch (e) { ok(false, `${name}: crashed, ${e.message}`); }
 });
@@ -258,20 +257,17 @@ if (fs.existsSync(testFile)) {
     /* per-spoke routing invariants */
     const spokeRt4 = rt4("RT-Spoke-Workloads");
     if (spokeRt4) {
-      ok(hubPrefixes.every(hp => spokeRt4.routes.some(r => r.prefix === hp)),
-        "spoke RT carries every declared hub prefix exactly");
-      const steering = ["RT-GatewaySubnet", "RT-Platform-Workloads", "RT-Management", "RT-NVA-Mgmt", "RT-NS-External", "RT-FW-External", "RT-AzureFirewallSubnet"];
+      ok(!hubPrefixes.some(hp => spokeRt4.routes.some(r => r.prefix === hp)) && p4.platformVnets.every(v => spokeRt4.routes.some(r => r.prefix === v.cidr)),
+        "spoke RT targets each platform VNet exactly and never the hub");
+      const steering = ["RT-GatewaySubnet", "RT-NVA-Mgmt", "RT-NS-External", "RT-FW-External", "RT-AzureFirewallSubnet"];
       steering.forEach(n => {
         const t = rt4(n);
         if (!t) return;
         ok(sCidrs.every(cs => t.routes.some(r => r.prefix === cs)), `${n}: exact route per spoke (${sCidrs.length})`);
         ok(!t.routes.some(r => r.prefix === "10.4.0.0/14"), `${n}: no spoke summary prefix`);
       });
-      /* direct-return exemptions for every NVA internal subnet */
-      const inSubs = (p4.nva ? p4.nva.tiers : []).flatMap(t => t.groups.map(g => g.intSubnet)).filter((v, i, a) => v && a.indexOf(v) === i);
-      inSubs.forEach(cidr2 => ok(
-        spokeRt4.routes.some(r => r.prefix === cidr2 && r.type === "Virtual Network"),
-        `spoke RT direct-return for ${cidr2}`));
+      /* no hub route, so no direct-return exemption is needed */
+      ok(!spokeRt4.routes.some(r => r.type === "Virtual Network"), "spoke RT carries no direct-return exemption");
       const nsInt = rt4("RT-NS-Internal");
       if (nsInt) ok(!nsInt.routes.some(r => sCidrs.includes(r.prefix) || r.prefix === "10.4.0.0/14"),
         "RT-NS-Internal carries no spoke routes");
@@ -309,8 +305,9 @@ if (fs.existsSync(testFile)) {
       const own = allocs[0];
       const peerHub = hubPrefixes.map(hp => ({ prefix: hp, src: "SYS", via: "peer" }));
       const eff = [{ prefix: own.cidr, src: "SYS", via: "intra" }, ...peerHub, ...udrs(spokeRt4)];
-      const dcIp = C.intToIp(C.parseCidr(hubPrefixes.length > 1 ? hubPrefixes[1] : hubPrefixes[0]).base + 260);
-      ok(lpm(eff, dcIp).via === ewIp, "SIM spoke→shared-services inspected");
+      const dcSub = p4.platformVnets.flatMap(v => v.subnets).find(x => x.key === "dc" && !x.reserved);
+      if (dcSub) ok(lpm(eff, C.intToIp(dcSub.base + 4)).via === ewIp, "SIM spoke→identity VNet inspected");
+      ok(lpm(eff, C.intToIp(C.parseCidr(hubPrefixes[0]).base + 70)).via === "peer", "SIM spoke→hub (DNS, Bastion) direct over peering");
       ok(lpm(eff, "8.8.8.8") && lpm(eff, "8.8.8.8").via !== "direct", "SIM spoke→internet steered to egress hop");
       st4.onprem.forEach(o => {
         const opIp = C.intToIp(C.parseCidr(o.cidr).base + 10);
@@ -352,7 +349,7 @@ if (fs.existsSync(testFile)) {
     for (let i = 0; i < subs4.length; i++) for (let j = i + 1; j < subs4.length; j++)
       if (C.overlaps(subs4[i].base, subs4[i].prefix, subs4[j].base, subs4[j].prefix)) ov++;
     ok(ov === 0, "no hub subnet overlaps");
-    if (ref) ok(p4.hub.subnets.some(s => s.cidr === "10.0.3.0/24") && p4.hub.subnets.some(s => s.cidr === "10.0.8.0/24"),
+    if (ref) ok(p4.hub.subnets.some(s => s.cidr === "10.0.3.0/24") && p4.hub.subnets.some(s => s.cidr === "10.0.7.0/24"),
       "baseline anchors intact in reference mode");
     const maxR4 = Math.max(...p4.routeTables.map(r => r.routes.length));
     ok(p4.capacity.guardrails.some(g => g.name.startsWith("UDRs per route table")), "UDR-budget guardrail present");
@@ -376,36 +373,35 @@ section("Scenario 5, flow symmetry (forward + return leg through the same hop)")
      "RT-GatewaySubnet carries To-NVA-Mgmt (exact subnet prefix)");
   const fwd = lpm(gw2, nvamIp).via, ret = lpm(mgmt2, "192.168.1.10").via;
   ok(fwd === "10.0.5.100" && ret === fwd, "on-prem ↔ NVA management: both legs via the East-West entry", `fwd=${fwd} ret=${ret}`);
-  ok(lpm(gw2, "10.0.33.10").via === lpm([...hubOwn2, ...peer2, ...udrs(rt2("RT-Platform-Workloads"))], "192.168.1.10").via,
-     "on-prem ↔ shared services: both legs via the same hop");
-  ok(lpm(gw2, "10.0.8.10").via === "intra-vnet", "on-prem → hub PE stays direct (documented exception, PE returns bypass UDRs)");
+  const idEff2 = [{ prefix: "10.1.0.0/24", src: "SYS", via: "intra-vnet" }, ...p2.hub.prefixes.map(cp => ({ prefix: cp, src: "SYS", via: "peering" })), ...udrs(rt2("RT-Platform-Identity"))];
+  ok(lpm(gw2, "10.1.0.4").via === "10.0.5.100" && lpm(idEff2, "192.168.1.10").via === "10.0.5.100", "on-prem ↔ identity VNet: both legs via the same hop");
+  ok(lpm(gw2, "10.1.2.10").via === "10.0.5.100", "on-prem → platform private endpoints is inspected (and SNAT'd): no direct exception");
+  ok(lpm(gw2, "10.0.1.68").via === "intra-vnet", "on-prem → DNS endpoint stays on the system route");
   ok(lpm(gw2, "10.0.0.10").via === "intra-vnet", "GatewaySubnet's own range is never captured by a UDR");
   ok(lpm(gw2, "10.0.1.10").via === "intra-vnet" && lpm(gw2, "10.0.5.10").via === "intra-vnet",
      "gateway → Bastion / inspector subnets stay on system routes");
   /* chained tiers: the management subnet is part of every lateral set */
-  ok(hasRoute(rt("RT-EW-Forward"), "10.0.7.0/24", "10.0.12.100") && hasRoute(rt("RT-EW-Internal-2"), "10.0.7.0/24", "10.0.0.132"),
+  ok(hasRoute(rt("RT-EW-Forward"), "10.0.7.0/24", "10.0.11.100") && hasRoute(rt("RT-EW-Internal-2"), "10.0.7.0/24", "10.0.0.132"),
      "chained East-West segments forward NVA-management traffic hop by hop");
 }
 
-/* ════════ scenario 6: Azure Firewall, no whole-hub capture of firewall replies ══ */
-section("Scenario 6, Azure Firewall direct-return exemption");
+/* ════════ scenario 6: Azure Firewall, replies to the firewall never loop back to its VIP ══ */
+section("Scenario 6, Azure Firewall: no hub route, no exemption");
 ["reference", "auto"].forEach(m => {
   const s = E.defaultState(); s.security.arch = "azfw"; s.azure.mode = m;
   const p = E.buildPlan(s);
   const sr = p.routeTables.find(r => r.name === "RT-Spoke-Workloads");
   const fw = p.hub.subnets.find(x => x.key === "azfw");
-  ok(sr.routes.some(r => r.name === "To-AzureFirewall-Direct" && r.prefix === fw.cidr && r.type === "Virtual Network"),
-     `${m}: spoke RT exempts AzureFirewallSubnet (${fw.cidr})`);
+  ok(!sr.routes.some(r => /Direct/.test(r.name)) && !sr.routes.some(r => { const q = C.parseCidr(r.prefix); return r.prefix !== "0.0.0.0/0" && q.ok && C.overlaps(q.base, q.prefix, fw.base, fw.prefix); }),
+     `${m}: no spoke route covers AzureFirewallSubnet (${fw.cidr}), so no exemption is needed`);
   const own = p.pools.flatMap(x => x.allocs)[0];
   const eff = [{ prefix: own.cidr, src: "SYS", via: "intra-vnet" }, ...p.hub.prefixes.map(hp => ({ prefix: hp, src: "SYS", via: "peering" })), ...udrs(sr)];
-  ok(lpm(eff, C.intToIp(fw.base + 5)).via === "direct", `${m}: replies to a firewall instance IP go direct, not to the firewall VIP`);
-  const dc = p.hub.subnets.find(x => x.key === "dc");
-  ok(lpm(eff, C.intToIp(dc.base + 10)).via === p.azfw.ip, `${m}: spoke → hub workloads still inspected by the firewall`);
+  ok(lpm(eff, C.intToIp(fw.base + 5)).via === "peering", `${m}: replies to a firewall instance IP go direct, not to the firewall VIP`);
+  const dc = p.platformVnets.flatMap(v => v.subnets).find(x => x.key === "dc");
+  ok(lpm(eff, C.intToIp(dc.base + 4)).via === p.azfw.ip, `${m}: spoke → platform workloads inspected by the firewall`);
 });
-ok(spokeRt.routes.some(r => r.name === "To-AzureFirewall-Direct" && r.prefix === "10.0.0.128/26"),
-   "chained Azure Firewall (fixture) gets the same exemption");
-ok(!rt2("RT-Spoke-Workloads").routes.some(r => r.name === "To-AzureFirewall-Direct"),
-   "no firewall exemption when no Azure Firewall is deployed");
+ok(!spokeRt.routes.some(r => /Direct/.test(r.name)) && !rt2("RT-Spoke-Workloads").routes.some(r => /Direct/.test(r.name)),
+   "no direct-return exemption in any design (fixture with a chained firewall, default dual NVA)");
 
 /* ════════ scenario 7: auto mode never routes the whole hub prefix hub-side ══════ */
 section("Scenario 7, auto mode platform routes + packing");
@@ -429,13 +425,10 @@ section("Scenario 7, auto mode platform routes + packing");
     const gwRt = p.routeTables.find(r => r.name === "RT-GatewaySubnet");
     ok(!gwRt.routes.some(x => { const q = C.parseCidr(x.prefix); return q.ok && C.overlaps(q.base, q.prefix, gwS.base, gwS.prefix); }),
        `${name}: no RT-GatewaySubnet route overlaps the GatewaySubnet range`);
-    /* every platform subnet is still steered from the gateway, exactly */
-    const gwEffA = [{ prefix: p.hub.prefixes[0], src: "SYS", via: "intra-vnet" }, ...udrs(gwRt)];
-    ["dc", "mon", "kv", "jump", "dnsin", "dnsout", "auto", "backup", "update"].forEach(k => {
-      const sn = p.hub.subnets.find(x => x.key === k);
-      if (sn) ok(lpm(gwEffA, C.intToIp(sn.base + 4)).via === p.ewHop.ip, `${name}: on-prem → ${sn.name} inspected`);
-    });
-    ["bastion", "pe", "azfw", "ewint", "nsint"].forEach(k => {
+    /* every platform VNet is steered from the gateway by its exact prefix; nothing inside the hub is */
+    const gwEffA = [{ prefix: p.hub.prefixes[0], src: "SYS", via: "intra-vnet" }, ...p.platformVnets.map(v => ({ prefix: v.cidr, src: "SYS", via: "peering" })), ...udrs(gwRt)];
+    p.platformVnets.forEach(v => v.subnets.forEach(sn => ok(lpm(gwEffA, C.intToIp(sn.base + 4)).via === p.ewHop.ip, `${name}: on-prem → ${sn.name} (${v.name}) inspected`)));
+    ["bastion", "dnsin", "dnsout", "azfw", "ewint", "nsint"].forEach(k => {
       const sn = p.hub.subnets.find(x => x.key === k);
       if (sn) ok(lpm(gwEffA, C.intToIp(sn.base + 4)).via === "intra-vnet", `${name}: on-prem → ${sn.name} not captured`);
     });
@@ -768,15 +761,12 @@ section("Scenario 11, spoke archetypes");
       const viaOf = (r) => r.type === "Internet" ? "internet" : r.type === "Virtual Network" ? "direct" : (r.nextHop || "").split(" ")[0];
       const effA = [{ prefix: m.cidr, src: "SYS", via: "intra-vnet" }, ...p.hub.prefixes.map(hp => ({ prefix: hp, src: "SYS", via: "peering" })),
                     ...rtA.routes.map(r => ({ prefix: r.prefix, src: "UDR", via: viaOf(r) }))];
-      const effHub = [...p.hub.prefixes.map(hp => ({ prefix: hp, src: "SYS", via: "intra-vnet" })), ...a.map(x => ({ prefix: x.cidr, src: "SYS", via: "peering" })),
-                      ...udrs(rtOf(p, "RT-Platform-Workloads"))];
+      const idV = p.platformVnets.find(v => v.key === "identity"), dcSn = idV.subnets.find(x => x.key === "dc");
+      const effId = [{ prefix: idV.cidr, src: "SYS", via: "intra-vnet" }, ...p.hub.prefixes.map(hp => ({ prefix: hp, src: "SYS", via: "peering" })), ...udrs(rtOf(p, "RT-Platform-Identity"))];
       const agIp = C.intToIp(m.base + agM.off + 10);
-      ["dnsin", "dc", "kv"].forEach(k => {
-        const sn = p.hub.subnets.find(x => x.key === k);
-        if (!sn || k === "kv") return;   // private endpoints answer directly, UDRs do not apply to their returns
-        const fwd = lpm(effA, C.intToIp(sn.base + 4)).via, ret = lpm(effHub, agIp).via;
-        ok(fwd === p.ewHop.ip && ret === fwd, `Application Gateway ↔ ${sn.name}: both legs through the same inspection hop`, `fwd=${fwd} ret=${ret}`);
-      });
+      const fwd = lpm(effA, C.intToIp(dcSn.base + 4)).via, ret = lpm(effId, agIp).via;
+      ok(fwd === p.ewHop.ip && ret === fwd, "Application Gateway ↔ identity VNet: both legs through the same inspection hop", `fwd=${fwd} ret=${ret}`);
+      ok(lpm(effA, p.dns.inbound).via === "peering", "Application Gateway → DNS endpoint: direct over peering (the endpoint has no route table)");
       ok(lpm(effA, "20.50.1.1").via === "internet", "Application Gateway management-plane traffic leaves directly to the Internet");
       ok(lpm(effA, C.intToIp(m.base + 10)).via === "intra-vnet", "Application Gateway → backends in its own spoke stay on the VNet system route");
     }
@@ -786,7 +776,7 @@ section("Scenario 11, spoke archetypes");
     ok(!ag.some(r => r.dir === "Outbound" && r.action === "Deny"), "NSG-Spoke-AppGateway never denies outbound (Internet must stay reachable)");
     const wo = nsgOf(p, "NSG-Spoke-Web-Online").rules.filter(r => r.action === "Allow" && /80|443/.test(r.port) && r.name !== "AllowFromAppTier");
     ok(wo.length === 1 && wo[0].src === "<own Application Gateway subnet>", "Online web tier admits only its own Application Gateway subnet");
-    ok(["RT-GatewaySubnet", "RT-Platform-Workloads"].every(n => rtOf(p, n).routes.some(r => r.prefix === m.cidr)) && p.capacity.guardrails[0].value.startsWith("6 /"),
+    ok(["RT-GatewaySubnet", "RT-NVA-Mgmt"].every(n => rtOf(p, n).routes.some(r => r.prefix === m.cidr)) && p.capacity.guardrails[0].value.startsWith("8 /"),
        "Online spokes stay peered and routed like Corp (per-spoke routes, peering count)");
     ok(X.csvSubnets(p).split("\r\n").some(l => l.includes("snet-appgw-crm-prod-westeurope") && l.includes("10.4.2.0/24") && l.includes("rt-appgw-crm-prod-westeurope") && l.includes("nsg-appgw-crm-prod-westeurope")),
        "subnet CSV: Application Gateway subnet with its own route table and NSG names");
@@ -798,9 +788,9 @@ section("Scenario 11, spoke archetypes");
     const tN = rtOf(build(st => { st.security.arch = "none"; st.spokes[0].type = "online"; }).p, "RT-Spoke-AppGateway");
     ok(tN.routes.length === 1 && tN.routes[0].type === "Internet", "no inspection: the gateway table is just 0.0.0.0/0 → Internet");
     const tF = rtOf(build(st => { st.security.arch = "azfw"; st.spokes[0].type = "online"; }).p, "RT-Spoke-AppGateway");
-    ok(tF.routes.some(r => r.name === "To-AzureFirewall-Direct") && tF.routes.filter(r => r.prefix === "0.0.0.0/0").every(r => r.type === "Internet") &&
+    ok(!tF.routes.some(r => /Direct|^To-Hub/.test(r.name)) && tF.routes.filter(r => r.prefix === "0.0.0.0/0").every(r => r.type === "Internet") &&
        !tF.routes.some(r => r.prefix === "0.0.0.0/0" && r.type === "Virtual Appliance"),
-       "Azure Firewall: gateway table keeps the firewall direct-return exemption, default route still Internet");
+       "Azure Firewall: gateway table has an Internet default, no hub route and no exemption");
   }
   /* every template: subnets stay inside the spoke and never overlap */
   {
@@ -829,7 +819,7 @@ section("Scenario 11, spoke archetypes");
     const everyRoute = p.routeTables.flatMap(r => r.routes.map(x => x.name + " " + x.prefix)).join("|");
     ok(!/lab-sandbox|poc-sandbox|100\.64\./.test(everyRoute), "no route table mentions a sandbox VNet or its range");
     ok(!p.nsgs.some(n => n.rules.some(r => /100\.64\./.test(r.src + r.dst))), "no NSG rule admits the sandbox range");
-    ok(p.capacity.guardrails[0].value.startsWith("6 /") && p.summary.totalSpokes === 5 && p.summary.sandboxVnets === 2, "sandboxes do not count against the peering limit or the spoke total");
+    ok(p.capacity.guardrails[0].value.startsWith("8 /") && p.summary.totalSpokes === 5 && p.summary.sandboxVnets === 2, "sandboxes do not count against the peering limit or the spoke total");
     ok(p.msgs.some(m => m.level === "info" && /sandbox VNets kept isolated/.test(m.title) && m.field === "spokes") && !p.hasErrors, "isolation is explained in a finding, without errors");
     const md = X.buildMarkdown(p, s, "2026-12-10");
     ok(/Sandbox VNets, isolated/.test(md) && /vnet-lab-sandbox-westeurope/.test(md), "markdown report lists sandbox VNets separately");
@@ -874,10 +864,10 @@ section("Scenario 11, spoke archetypes");
   }
 }
 
-/* ════════ scenario 12: connectivity-only hub + platform VNets (IP Plan 6.0) ═════ */
-section("Scenario 12, minimal hub layout");
+/* ════════ scenario 12: platform landing zone, hub + optional platform VNets ═════ */
+section("Scenario 12, platform landing zone: hub + optional platform VNets");
 {
-  const build6 = (mut) => { const s = E6.defaultState(); if (mut) mut(s); return { s, p: E6.buildPlan(s) }; };
+  const build6 = (mut) => { const s = pre31(E6.defaultState()); if (mut) mut(s); return { s, p: E6.buildPlan(s) }; };
   const rtOf = (p, n) => p.routeTables.find(x => x.name === n);
   const nsgOf = (p, n) => p.nsgs.find(x => x.name === n);
   const hubSub = (p, k) => p.hub.subnets.find(x => x.key === k);
@@ -894,23 +884,23 @@ section("Scenario 12, minimal hub layout");
   /* defaults and backward compatibility */
   ok(E6.defaultState().azure.layout === "minimal", "new designs default to the connectivity-only hub");
   {
-    const s0 = E6.defaultState(); delete s0.azure.layout;
+    const s0 = pre31(E6.defaultState()); delete s0.azure.layout; delete s0.platform;
     const p0 = E6.buildPlan(s0);
-    ok(p0.layout === "classic" && p0.platformVnets.length === 0 && p0.hub.prefixes.length === 3 && p0.hub.subnets.some(x => x.key === "dc" && x.cidr === "10.0.33.0/24"),
-       "a design saved before 6.0 (no layout field) keeps the 5.x hub and its addresses");
-    ok(p0.msgs.some(m => m.level === "info" && /Hub layout 5\.x/.test(m.title) && m.field === "services"), "the 5.x layout is pointed out with a note, not a warning");
+    ok(p0.platformVnets.map(v => v.key).join() === "identity,management" && p0.hub.prefixes.length === 1 && !p0.hub.subnets.some(x => x.key === "dc"),
+       "a design saved with hub-hosted services is re-planned with an identity and a management VNet");
+    ok(p0.msgs.some(m => m.level === "warn" && /Platform services now have their own VNets/.test(m.title) && m.field === "services"), "the changed addresses are flagged with a warning");
   }
 
   const { s, p } = build6();
-  ok(!p.hasErrors && !p.msgs.some(m => /Hub layout 5\.x/.test(m.title)), "default 6.0 design builds without errors");
+  ok(!p.hasErrors && !p.msgs.some(m => /own VNets/.test(m.title)), "a current design builds without errors and without the migration warning");
 
-  /* hub = connectivity only, 5.x anchors kept */
-  ok(p.layout === "minimal" && p.hub.prefixes.join() === "10.0.0.0/19" && p.hub.declared === 8192 && p.hub.sections.length === 1, "reference: the hub declares one /19 (was three)");
+  /* hub = connectivity only */
+  ok(p.hub.prefixes.join() === "10.0.0.0/19" && p.hub.declared === 8192 && p.hub.sections.length === 1, "reference: the hub declares one /19");
   ok(!["dc", "mon", "kv", "jump", "auto", "backup", "update", "pe"].some(k => hubSub(p, k)), "the hub holds no identity, shared-services, management or private-endpoint subnet");
   ok(hubSub(p, "gw").cidr === "10.0.0.0/26" && hubSub(p, "bastion").cidr === "10.0.1.0/26" && hubSub(p, "nsint").cidr === "10.0.3.0/24" &&
      hubSub(p, "ewint").cidr === "10.0.5.0/24" && hubSub(p, "nvam").cidr === "10.0.7.0/24" &&
      p.ilbs.find(l => l.name === "ILB-EW-Outbound").vip === "10.0.5.100" && p.ilbs.find(l => l.name === "ILB-NS-Outbound").vip === "10.0.3.100",
-     "connectivity anchors and inspection VIPs are the 5.x ones");
+     "connectivity anchors and inspection VIPs at their reference addresses");
   ok(hubSub(p, "dnsin").cidr === "10.0.1.64/28" && hubSub(p, "dnsout").cidr === "10.0.1.80/28" && p.dns.inbound === "10.0.1.68" && /^None/.test(hubSub(p, "dnsin").rt),
      "DNS resolver endpoints sit in the hub after Bastion, without a route table");
   ok(build6(st => { st.security.ew.groups = [{ kind: "vm", count: 2 }, { kind: "vm", count: 2 }, { kind: "vm", count: 2 }]; }).p.dns.inbound === "10.0.1.68",
@@ -954,7 +944,7 @@ section("Scenario 12, minimal hub layout");
      "spoke route table: Internet, platform VNets, other spokes, on-premises", sr.routes.map(r => r.name).join());
   ok(!sr.routes.some(r => /^To-Hub|Direct/.test(r.name)) && !hitsHub(p, sr), "no spoke route targets the hub, so no direct-return exemption is needed");
   ok(!rtOf(p, "RT-Platform-Workloads") && !rtOf(p, "RT-Management") && rtOf(p, "RT-Platform-Identity") && rtOf(p, "RT-Platform-Management"),
-     "one route table per platform VNet replaces the 5.x hub tables");
+     "one route table per platform VNet, no hub-wide platform table");
 
   /* flow symmetry replay (Section 6.7): forward and return leg must use the same hop */
   {
@@ -1037,8 +1027,26 @@ section("Scenario 12, minimal hub layout");
        "platform parts map to the hub, identity and management VNets; Security has none");
     ok(p.platformVnets.map(v => v.subscription).join() === "Identity,Management", "each platform VNet names its CAF subscription");
     ok(by("Corp").vnet === "5 spoke VNets" && by("Corp").kind === "vnets" && by("Online").kind === "none" && by("Sandbox").kind === "none", "application and sandbox parts are counted");
-    const c = E.buildPlan(E.defaultState()).landingZones;                       // 5.x layout
-    ok(by("Identity", c).kind === "inhub" && by("Management", c).kind === "inhub" && /DomainControllers/.test(by("Identity", c).note), "5.x layout: identity and management are shown as living inside the hub");
+    /* Identity, Management and Security are optional; Connectivity is always planned */
+    ok(!pv(p, "security") && by("Security").kind === "none" && /No VNet selected/.test(by("Security").note), "Security has no VNet unless it is ticked");
+    const sec = build6(st => { st.platform.security = true; }).p, sv = pv(sec, "security");
+    ok(sv && sv.name === "vnet-security-westeurope" && sv.cidr === "10.1.4.0/24" && sv.subscription === "Security" && sv.subnets.map(x => x.cidr).join() === "10.1.4.0/26,10.1.4.64/26",
+       "Security VNet when ticked: 10.1.4.0/24 with a tooling subnet and a private-endpoint subnet");
+    ok(rtOf(sec, "RT-Platform-Security") && rtOf(sec, "RT-Spoke-Workloads").routes.some(r => r.prefix === "10.1.4.0/24") && rtOf(sec, "RT-GatewaySubnet").routes.some(r => r.prefix === "10.1.4.0/24") &&
+       nsgOf(sec, "NSG-Security") && sec.capacity.guardrails[0].value.startsWith("9 /") && by("Security", sec.landingZones).vnet === "vnet-security-westeurope" && !sec.hasErrors,
+       "the Security VNet is routed, secured, counted and listed like the other platform VNets");
+    ok(pv(sec, "identity").cidr === "10.1.0.0/24" && pv(sec, "management").cidr === "10.1.2.0/23", "ticking Security moves no other platform VNet");
+    const none = build6(st => { st.platform = { identity: false, management: false, security: false }; }).p;
+    ok(none.platformVnets.length === 0 && none.hub.prefixes.join() === "10.0.0.0/19" && !none.hasErrors && !rtOf(none, "RT-Platform-Identity") && !nsgOf(none, "NSG-JumpServers") && !nsgOf(none, "NSG-SharedServices") &&
+       rtOf(none, "RT-Spoke-Workloads").routes.map(r => r.name).join() === "To-Internet,To-OtherSpokes,To-OnPremises" && none.capacity.guardrails[0].value.startsWith("6 /"),
+       "no platform VNet ticked: hub and spokes only, no platform route, NSG or peering");
+    const idOnly = build6(st => { st.platform.management = false; }).p;
+    ok(idOnly.platformVnets.map(v => v.key).join() === "identity" && pv(idOnly, "identity").cidr === "10.1.0.0/24" && !nsgOf(idOnly, "NSG-Management") && nsgOf(idOnly, "NSG-SharedServices") &&
+       by("Management", idOnly.landingZones).kind === "none" && !idOnly.hasErrors, "Management unticked: only the identity VNet, at the same address");
+    ok(build6(st => { delete st.platform; }).p.platformVnets.map(v => v.key).join() === "identity,management", "a design without the platform field plans Identity and Management, not Security");
+    const autoSec = build6(st => { st.azure.mode = "auto"; st.platform.security = true; }).p;
+    ok(autoSec.platformVnets.length === 3 && !autoSec.hasErrors && autoSec.platformVnets.every((a, i) => autoSec.platformVnets.every((b, j) => i === j || !C.overlaps(a.base, a.prefix, b.base, b.prefix))),
+       "Auto mode packs all three platform VNets without overlap");
     ok(by("Identity", build6(st => { st.services.dc = false; }).p.landingZones).kind === "none", "a part with no enabled service shows no VNet");
     const mix = build6(st => { st.spokes[0].type = "online"; st.spokes[4].type = "sandbox"; }).p.landingZones;
     ok(by("Online", mix).vnet === "1 spoke VNet" && by("Corp", mix).vnet === "3 spoke VNets" && by("Sandbox", mix).kind === "isolated", "Online and Sandbox spokes appear under their own part");
@@ -1049,8 +1057,7 @@ section("Scenario 12, minimal hub layout");
     ok(/### VNets by landing zone/.test(md) && /\| Platform \| Management \| vnet-management-westeurope \| 10\.1\.2\.0\/23 \|/.test(md), "markdown report lists the VNets by landing zone");
     ok(/### Identity VNet, `vnet-identity-westeurope` \(`10\.1\.0\.0\/24`\)/.test(md) && /### Management VNet, `vnet-management-westeurope`/.test(md) && /\| Subnet-DomainControllers \| 10\.1\.0\.0\/26 \|/.test(md),
        "markdown report has a section per platform VNet");
-    ok(/\| Hub layout \| Connectivity-only hub/.test(md) && /\| Hub layout \| Identity and shared services inside the hub/.test(X.buildMarkdown(E.buildPlan(E.defaultState()), E.defaultState(), "2026-12-10")),
-       "markdown report names the hub layout (6.0 and 5.x)");
+    ok(/\| Platform VNets \| vnet-identity-westeurope, vnet-management-westeurope \|/.test(md), "markdown report names the platform VNets in its summary");
     const vn = X.csvVnets(p).split("\r\n"), sn = X.csvSubnets(p).split("\r\n");
     ok(vn.some(l => l.startsWith("vnet-identity-westeurope,Platform,") && l.includes("10.1.0.0/24")) && vn.some(l => l.startsWith("vnet-management-westeurope,Platform,Management,")), "VNet CSV lists the platform VNets");
     ok(sn.some(l => l.startsWith("Platform,vnet-identity-westeurope,Identity,Subnet-DomainControllers,10.1.0.0/26") && l.includes("RT-Platform-Identity")) &&
@@ -1059,14 +1066,125 @@ section("Scenario 12, minimal hub layout");
     ok(sn.filter(l => l.startsWith("Platform,")).every(l => l.split(",").length >= cols), "platform CSV rows have every column");
   }
   /* limits, warnings, persistence */
-  ok(p.capacity.guardrails[0].value.startsWith("8 /") && /2 platform VNets/.test(p.capacity.guardrails[0].note) && p.summary.platformVnets === 2 && p.summary.layout === "minimal",
+  ok(p.capacity.guardrails[0].value.startsWith("8 /") && /2 platform VNets/.test(p.capacity.guardrails[0].note) && p.summary.platformVnets === 2,
      "peering count includes the platform VNets (5 spokes + 2 + Region 2)", p.capacity.guardrails[0].value);
   ok(build6(st => { st.security.arch = "none"; }).p.msgs.some(m => m.level === "warn" && /Platform VNets need a transit hop/.test(m.title) && m.field === "security"),
      "no inspection: warns that spokes cannot reach platform VNets through the hub");
   ok(p.peering.notes.some(n => /vnet-identity-westeurope/.test(n) && /never peered to spokes/.test(n)), "peering notes cover the platform VNets");
   {
     const savedD = JSON.parse(X.designJson(s, "x"));
-    ok(savedD.state.azure.layout === "minimal" && E6.buildPlan(Object.assign(E6.defaultState(), savedD.state)).layout === "minimal", "the layout is part of the saved design");
+    const reD = E6.buildPlan(Object.assign(E6.defaultState(), savedD.state));
+    ok(savedD.state.azure.layout === "minimal" && JSON.stringify(savedD.state.platform) === JSON.stringify({ identity: true, management: true, security: false }) && !reD.msgs.some(m => /own VNets/.test(m.title)),
+       "a saved design records its platform VNets and reloads without the migration warning");
+  }
+}
+
+/* ════════ scenario 13: 3.1 defaults, CAF names, NVA and hub options ═════ */
+section("Scenario 13, defaults and options (app 3.1)");
+{
+  const mk = (mut) => { const s = E6.defaultState(); if (mut) mut(s); return { s, p: E6.buildPlan(s) }; };
+  const dualLegacy = (mut) => mk(st => { pre31(st); if (mut) mut(st); });
+  const rtBy = (p, id) => p.routeTables.find(x => (x.id || x.name) === id);
+  const nsgBy = (p, id) => p.nsgs.find(x => (x.id || x.name) === id);
+  const hubSub = (p, k) => p.hub.subnets.find(x => x.key === k);
+  const allStrings = (p) => JSON.stringify(Object.assign({}, p, { state: undefined }), (k, v) => (k === "id" || k === "cfg" ? undefined : v));
+
+  /* ── defaults of a new design ── */
+  {
+    const d = E6.defaultState();
+    ok(d.security.arch === "azfw" && d.azure.naming === "caf" && d.azure.layout === "minimal", "new designs: Azure Firewall, CAF names, connectivity-only hub");
+    const { p } = mk();
+    ok(!p.hasErrors && p.summary.arch === "Azure Firewall Premium" && p.azfw && p.azfw.ip === "10.0.0.132" && p.nva.tiers.length === 0, "default design builds: Azure Firewall at 10.0.0.132, no NVA tier");
+    ok(rtBy(p, "RT-Spoke-Workloads").routes.every(r => r.type !== "Virtual Appliance" || r.nextHop.startsWith("10.0.0.132")), "default design: every spoke route points at the firewall");
+    const s0 = E6.defaultState(); delete s0.azure.naming; delete s0.azure.layout; s0.security.arch = "dual";
+    const old = E6.buildPlan(s0);
+    ok(old.naming === "legacy" && old.summary.arch.startsWith("Dual-tier") && old.routeTables.some(r => r.name === "RT-GatewaySubnet"), "a design saved without a naming field keeps its architecture and its descriptive names");
+  }
+
+  /* ── CAF names ── */
+  {
+    const { p } = mk(st => { st.security.arch = "dual"; st.spokes[0].type = "online"; });
+    const leg = dualLegacy(st => { st.spokes[0].type = "online"; }).p;
+    ok(p.naming === "caf" && !/\b(RT|NSG|ILB|ASG|Subnet)-[A-Za-z0-9]/.test(allStrings(p)), "CAF naming: no descriptive RT-/NSG-/ILB-/ASG-/Subnet- name is left anywhere in the plan",
+       (allStrings(p).match(/\b(RT|NSG|ILB|ASG|Subnet)-[A-Za-z0-9-]+/) || [])[0]);
+    ok(rtBy(p, "RT-GatewaySubnet").name === "rt-gateway-subnet-westeurope" && rtBy(p, "RT-NVA-Mgmt").name === "rt-nva-mgmt-westeurope" &&
+       nsgBy(p, "NSG-Bastion").name === "nsg-bastion-westeurope" && p.ilbs.find(l => l.id === "ILB-EW-Outbound").name === "lbi-ew-outbound-westeurope",
+       "hub route tables, NSGs and load balancers get rt-/nsg-/lbi- names with the region");
+    ok(rtBy(p, "RT-Platform-Identity").name === "rt-identity-westeurope" && rtBy(p, "RT-Platform-Management").name === "rt-management-westeurope", "platform route tables take the name they are deployed under");
+    ok(rtBy(p, "RT-Spoke-Workloads").name === "rt-spoke-workloads" && nsgBy(p, "NSG-Spoke-Web-Online").name === "nsg-spoke-web-online" && nsgBy(p, "NSG-PrivateEndpoints").name === "nsg-private-endpoints",
+       "per-spoke templates carry no region (the deployed name adds spoke, environment and region)");
+    ok(hubSub(p, "nsint").name === "snet-ns-internal" && hubSub(p, "dnsin").name === "snet-dns-inbound" && hubSub(p, "nvam").rt === "rt-nva-mgmt-westeurope" && hubSub(p, "nvam").nsg === "nsg-nva-mgmt-westeurope",
+       "hub subnets get snet- names and reference the renamed route table and NSG");
+    ok(["gw", "azfw", "bastion"].every(k => /^(GatewaySubnet|AzureFirewallSubnet|AzureBastionSubnet)$/.test(hubSub(p, k).name)), "Azure-mandated subnet names never change");
+    ok(p.platformVnets[0].subnets[0].name === "snet-domain-controllers" && p.asgs.some(a => a.name === "asg-web-servers" && a.id === "ASG-WebServers"), "platform subnets and ASGs follow");
+    ok(rtBy(p, "RT-Spoke-Workloads").routes.some(r => /lbi-ew-outbound-westeurope/.test(r.nextHop)) && /rt-gateway-subnet-westeurope/.test(rtBy(p, "RT-NVA-Mgmt").note),
+       "next-hop labels and notes use the same names");
+    /* only names differ: addresses, routes and rules are the same plan */
+    const shape = (q) => JSON.stringify({ hub: q.hub.subnets.map(x => [x.key, x.cidr]), rts: q.routeTables.map(t => [t.id || t.name, t.routes.map(r => [r.prefix, r.type, (r.nextHop || "").split(" ")[0]])]),
+      nsgs: q.nsgs.map(n => [n.id || n.name, n.rules.map(r => [r.prio, r.dir, r.port, r.action])]), pools: q.pools.map(x => x.allocs.map(a => a.cidr)) });
+    ok(shape(p) === shape(leg), "CAF naming changes names only: same addresses, routes and rules as the descriptive naming");
+    ok(!/RT-|NSG-|Subnet-/.test(X.csvAll(p)) && /rt-gateway-subnet-westeurope/.test(X.csvAll(p)) && /snet-ns-internal/.test(X.buildMarkdown(p, E6.defaultState(), "2026-12-10")), "exports carry the CAF names");
+    const userNamed = mk(st => { st.security.arch = "dual"; st.security.ns.groups[0].name = "RT-Core"; st.spokes[0].name = "NSG-Team"; }).p;
+    ok(userNamed.nva.tiers[0].groups[0].display === "RT-Core" && userNamed.pools.flatMap(x => x.allocs)[0].label === "NSG-Team", "names typed by the user are left alone");
+    ok(p.msgs.every(m => m.field), "findings still map to an input after renaming");
+  }
+
+  /* ── single-arm East-West ── */
+  {
+    const two = dualLegacy().p, one = dualLegacy(st => { st.security.ewSingleArm = true; }).p;
+    ok(!hubSub(two, "ewext").reserved && rtBy(two, "RT-EW-External") && nsgBy(two, "NSG-EW-External"), "two-arm (default): Subnet-EW-External, its route table and NSG exist");
+    ok(hubSub(one, "ewext").reserved && hubSub(one, "ewext").cidr === "10.0.4.0/24" && hubSub(one, "ewint").cidr === "10.0.5.0/24" && !rtBy(one, "RT-EW-External") && !nsgBy(one, "NSG-EW-External"),
+       "single-arm: the external subnet is only reserved, its route table and NSG are gone, the internal anchor stays");
+    const ew = one.nva.tiers.find(t => t.key === "ew");
+    ok(ew.instances.every(i => i.ext === null && i.int) && ew.hop.ip === "10.0.5.100" && one.nva.tiers.find(t => t.key === "ns").instances.every(i => i.ext), "single-arm: East-West instances have no external NIC, North-South keeps both arms");
+    ok(!nsgBy(one, "NSG-EW-Internal").rules.some(r => r.name === "AllowFromEWExternal") && nsgBy(one, "NSG-NS-Internal").rules.find(r => r.name === "AllowFromEW").src === "10.0.5.0/24",
+       "single-arm: NSGs no longer name the external subnet");
+    const core = (q) => JSON.stringify(["RT-GatewaySubnet", "RT-Spoke-Workloads", "RT-EW-Internal", "RT-NVA-Mgmt"].map(n => rtBy(q, n).routes));
+    ok(core(one) === core(two) && !one.hasErrors && one.summary.ewSingleArm && one.msgs.some(m => /single-arm/.test(m.title) && m.field === "security"), "single-arm: data-plane routing is unchanged, and a note explains the option");
+    const auto1 = dualLegacy(st => { st.azure.mode = "auto"; st.security.ewSingleArm = true; }).p, auto2 = dualLegacy(st => { st.azure.mode = "auto"; }).p;
+    ok(!hubSub(auto1, "ewext") && auto1.hub.subnetted === auto2.hub.subnetted - 256 && !auto1.hasErrors, "single-arm in Auto mode: the /24 is not allocated at all");
+    const chain = dualLegacy(st => { st.security.ewSingleArm = true; st.security.ew.groups = [{ kind: "vm", count: 2 }, { kind: "vm", count: 2 }]; }).p;
+    ok(!chain.hasErrors && chain.nva.tiers.find(t => t.key === "ew").groups[0].extName === "Subnet-EW-Forward" && rtBy(chain, "RT-EW-Forward"), "single-arm with a chain: group 1 keeps its forward subnet");
+    ok(!mk(st => { st.security.arch = "single"; st.security.ewSingleArm = true; }).p.summary.ewSingleArm && !mk(st => { st.security.ewSingleArm = true; }).p.summary.ewSingleArm,
+       "the option only applies to a dual-tier design");
+  }
+
+  /* ── out-of-band NVA management ── */
+  {
+    const inb = dualLegacy().p, oob = dualLegacy(st => { st.security.nvaMgmtOob = true; }).p;
+    ok(rtBy(inb, "RT-NVA-Mgmt").routes.some(r => r.prefix === "0.0.0.0/0") && !rtBy(oob, "RT-NVA-Mgmt").routes.some(r => r.prefix === "0.0.0.0/0"), "out-of-band: RT-NVA-Mgmt loses its default route");
+    const lat = (q) => JSON.stringify(rtBy(q, "RT-NVA-Mgmt").routes.filter(r => r.prefix !== "0.0.0.0/0"));
+    ok(lat(inb) === lat(oob) && rtBy(oob, "RT-NVA-Mgmt").bgp === "Disabled" && rtBy(oob, "RT-GatewaySubnet").routes.some(r => r.name === "To-NVA-Mgmt"), "out-of-band: lateral and on-premises management routes stay inspected and symmetric");
+    ok(oob.summary.mgmtOob && oob.msgs.some(m => /out-of-band/.test(m.title) && /NAT gateway/.test(m.text)) && /NAT gateway/.test(rtBy(oob, "RT-NVA-Mgmt").note), "out-of-band: the plan says the subnet needs its own egress");
+    ok(!mk(st => { st.security.nvaMgmtOob = true; }).p.summary.mgmtOob, "the option does nothing without an NVA tier");
+  }
+
+  /* ── tight hub declaration ── */
+  {
+    const full = dualLegacy().p, tight = dualLegacy(st => { st.azure.hubTight = true; }).p;
+    ok(full.hub.prefixes.join() === "10.0.0.0/19" && tight.hub.prefixes.join() === "10.0.0.0/21" && tight.hub.declared === 2048 && tight.hub.tight, "tight: the hub declares the /21 its subnets need, not the /19", tight.hub.prefixes.join());
+    ok(JSON.stringify(tight.hub.subnets.map(x => [x.key, x.cidr])) === JSON.stringify(full.hub.subnets.map(x => [x.key, x.cidr])) && JSON.stringify(tight.routeTables) === JSON.stringify(full.routeTables),
+       "tight: no subnet address and no route changes in the connectivity-only layout");
+    const act = tight.hub.subnets.filter(x => !x.reserved), H = C.parseCidr(tight.hub.prefixes[0]);
+    ok(act.every(x => x.base >= H.base && x.base + C.sizeOf(x.prefix) <= H.base + H.size), "tight: every active hub subnet is inside the declared prefix");
+    ok(mk(st => { st.azure.hubTight = true; }).p.hub.prefixes.join() === "10.0.0.0/23", "tight with the default Azure Firewall hub: a /23");
+    ok(tight.msgs.some(m => /declares only the space in use/.test(m.title) && m.field === "az-mode") && /only the space in use/.test(tight.masterRows.find(r => /Platform Landing Zone/.test(r.name)).note), "tight: explained in a finding and in the master table");
+    ok(dualLegacy(st => { st.azure.mode = "auto"; st.azure.hubTight = true; }).p.summary.hubTight === false, "the option applies to the reference layout only (Auto is already right-sized)");
+    const bare = dualLegacy(st => { st.azure.hubTight = true; st.security.arch = "none"; Object.keys(st.services).forEach(k => { st.services[k] = false; }); st.connectivity.expressRoute = false; st.connectivity.vpn = false; }).p;
+    ok(bare.hub.prefixes.length === 0 && !bare.hasErrors, "tight: a hub with nothing deployed declares no prefix");
+  }
+
+  /* ── options combine, and persist ── */
+  {
+    const r = mk(st => { st.security.arch = "dual"; st.security.ewSingleArm = true; st.security.nvaMgmtOob = true; st.azure.hubTight = true; });
+    const md = X.buildMarkdown(r.p, r.s, "2026-12-10");
+    ok(/\| Names \| CAF abbreviations/.test(md) && /\| Options \| hub declares only the space in use; East-West NVAs single-arm; NVA management egress out-of-band \|/.test(md) && /none \(single-arm\)/.test(md),
+       "markdown report names the naming scheme, the options and the missing external NIC");
+    ok(/\| Names \| Descriptive hub names/.test(X.buildMarkdown(E.buildPlan(E.defaultState()), E.defaultState(), "2026-12-10")), "markdown report of an older design says descriptive names");
+    const { s, p } = mk(st => { st.security.arch = "dual"; st.security.ewSingleArm = true; st.security.nvaMgmtOob = true; st.azure.hubTight = true; st.spokes[0].type = "online"; });
+    ok(!p.hasErrors && p.summary.ewSingleArm && p.summary.mgmtOob && p.summary.hubTight && p.naming === "caf", "all options together build without errors");
+    const again = E6.buildPlan(Object.assign(E6.defaultState(), JSON.parse(X.designJson(s, "x")).state));
+    ok(again.summary.ewSingleArm && again.summary.mgmtOob && again.summary.hubTight && again.naming === "caf" && again.hub.prefixes.join() === p.hub.prefixes.join(), "every option is part of the saved design");
   }
 }
 

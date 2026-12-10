@@ -31,8 +31,10 @@
       ["Azure supernet", state.azure.cidr],
       ["Region (naming)", s.region],
       ["Layout mode", s.mode === "reference" ? `v${V.ipPlan} reference (/13 regional template)` : "Auto right-size"],
-      ["Hub layout", s.layout === "minimal" ? "Connectivity-only hub, identity and shared services in platform VNets (IP Plan 6.0)" : "Identity and shared services inside the hub (IP Plan 5.x layout)"],
+      ["Platform VNets", (plan.platformVnets || []).map(v => v.name).join(", ") || "none (hub only)"],
       ["Architecture", s.arch],
+      ["Names", s.naming === "caf" ? "CAF abbreviations for hub objects (rt-, nsg-, snet-, lbi-)" : "Descriptive hub names (RT-, NSG-, Subnet-, ILB-)"],
+      ["Options", [s.hubTight && "hub declares only the space in use", s.ewSingleArm && "East-West NVAs single-arm", s.mgmtOob && "NVA management egress out-of-band"].filter(Boolean).join("; ") || "-"],
       ["Hybrid connectivity", s.hybrid],
       ["On-prem prefixes", plan.onprem.map(o => `${o.name}: ${o.cidr}`).join("; ") || "-"],
       ["Spokes", String(s.totalSpokes)],
@@ -70,7 +72,7 @@
           } else {
             lines.push(`**${g.display}, ${t.label}${pos}**: ${g.count}× ${g.ha ? `active-active behind ${g.ilbName} (VIP ${g.hop.ip})` : "single instance (next hop = NIC IP)"}\n`);
             lines.push(mdTable(["NVA", "External NIC", "Internal NIC", "Mgmt NIC", "Loopback VIP"],
-              g.instances.map(x => [x.name, `${x.ext} (${g.extName || extS})`, `${x.int} (${g.intName || intS})`, x.mgmt || "-", x.loopbacks.join(", ") || "-"])));
+              g.instances.map(x => [x.name, x.ext ? `${x.ext} (${g.extName || extS})` : "none (single-arm)", `${x.int} (${g.intName || intS})`, x.mgmt || "-", x.loopbacks.join(", ") || "-"])));
           }
         });
       });

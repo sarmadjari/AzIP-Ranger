@@ -186,7 +186,10 @@
     state.azure.mode = ($('input[name="az-mode"]:checked') || {}).value || "reference";
     state.azure.reserveRegion2 = $("#az-region2").checked;
     state.azure.headroom = $("#az-headroom").checked;
-    state.azure.layout = (($('input[name="hub-layout"]:checked') || {}).value === "classic") ? "classic" : "minimal";
+    state.azure.layout = "minimal";
+    state.platform = { identity: $("#plat-identity").checked, management: $("#plat-management").checked, security: $("#plat-security").checked };
+    state.azure.hubTight = $("#az-hubtight").checked;
+    state.azure.naming = $("#az-caf").checked ? "caf" : "legacy";
     // hybrid gateways only make sense with at least one on-prem network
     const hasOnprem = (state.onprem || []).some(o => (o.cidr || "").trim());
     state.connectivity.expressRoute = hasOnprem && $("#conn-er").checked;
@@ -205,9 +208,11 @@
     state.security.azfwPos = clampInt($("#azfw-pos").value, 1, 999, state.security.azfwPos || 1);
     state.security.azfwReserve = $("#sec-azfw-reserve").checked;
     state.security.azfwMgmt = $("#azfw-mgmt").checked;
+    state.security.ewSingleArm = $("#sec-ew-single").checked;
+    state.security.nvaMgmtOob = $("#sec-mgmt-oob").checked;
     state.services.bastion = $("#svc-bastion").checked;
     state.services.dns = $("#svc-dns").checked;
-    state.services.dc = $("#svc-dc").checked;
+    state.services.dc = true;                       // domain controllers follow the Identity VNet tickbox
     state.services.mon = $("#svc-mon").checked;
     state.services.kv = $("#svc-kv").checked;
     state.services.jump = $("#svc-jump").checked;
@@ -259,8 +264,16 @@
     delete s.mixedNvaRole;
     if (!["dual", "single", "azfw", "none"].includes(s.arch)) s.arch = "dual";
     if (!st.azure.region) st.azure.region = "westeurope";
-    // a design saved before IP Plan 6.0 has no layout: it keeps the 5.x hub, so nothing moves
-    st.azure.layout = st.azure.layout === "minimal" ? "minimal" : "classic";
+    // a design saved while identity and management services were hub subnets is re-planned
+    // with platform VNets: tell the user once that those addresses changed
+    if (st.azure.layout !== "minimal") {
+      setTimeout(() => toast("This design had identity and management services inside the hub. They are now planned in their own VNets: check the new addresses on the IP Plan tab."), 0);
+    }
+    st.azure.layout = "minimal";
+    const pf = st.platform || {};
+    st.platform = { identity: pf.identity !== false && st.services.dc !== false, management: pf.management !== false, security: pf.security === true };
+    // ... and no naming field: it keeps the descriptive names it was deployed with
+    st.azure.naming = st.azure.naming === "caf" ? "caf" : "legacy";
     if (!Array.isArray(st.spokes)) {
       const o = st.spokes || {};
       const arr = [];
@@ -280,7 +293,10 @@
     $$('input[name="az-mode"]').forEach(r => r.checked = r.value === state.azure.mode);
     $("#az-region2").checked = state.azure.reserveRegion2;
     $("#az-headroom").checked = state.azure.headroom;
-    $$('input[name="hub-layout"]').forEach(r => r.checked = r.value === (state.azure.layout === "minimal" ? "minimal" : "classic"));
+    const pfw = state.platform || {};
+    $("#plat-identity").checked = pfw.identity !== false;
+    $("#plat-management").checked = pfw.management !== false;
+    $("#plat-security").checked = pfw.security === true;
     $("#conn-er").checked = state.connectivity.expressRoute;
     $("#conn-vpn").checked = state.connectivity.vpn;
     $("#conn-rs").checked = state.connectivity.routeServer;
@@ -291,9 +307,12 @@
     $$('input[name="azfw-tier"]').forEach(r => r.checked = r.value === (state.security.azfwTier || "ns"));
     $("#sec-azfw-reserve").checked = state.security.azfwReserve;
     $("#azfw-mgmt").checked = state.security.azfwMgmt;
+    $("#sec-ew-single").checked = !!state.security.ewSingleArm;
+    $("#sec-mgmt-oob").checked = !!state.security.nvaMgmtOob;
+    $("#az-hubtight").checked = !!state.azure.hubTight;
+    $("#az-caf").checked = state.azure.naming === "caf";
     $("#svc-bastion").checked = state.services.bastion;
     $("#svc-dns").checked = state.services.dns;
-    $("#svc-dc").checked = state.services.dc;
     $("#svc-mon").checked = state.services.mon;
     $("#svc-kv").checked = state.services.kv;
     $("#svc-jump").checked = state.services.jump;
@@ -659,14 +678,9 @@
     $("#conn-er").disabled = !hasOnprem;
     $("#conn-vpn").disabled = !hasOnprem;
     $("#conn-gate-hint").hidden = hasOnprem;
-    // hub layout: sizes, labels and the hint follow the chosen layout
-    const minimalHub = state.azure.layout === "minimal";
-    $$("#card-services [data-sz]").forEach(el => { el.textContent = el.dataset.sz.split("|")[minimalHub ? 1 : 0]; });
-    $$("#card-services [data-lbl]").forEach(el => { el.textContent = el.dataset.lbl.split("|")[minimalHub ? 1 : 0]; });
-    $$("#card-services [data-grp]").forEach(el => { el.textContent = el.dataset.grp.split("|")[minimalHub ? 1 : 0]; });
-    $("#hub-layout-hint").innerHTML = minimalHub
-      ? `One VNet per CAF platform subscription: the <b>hub</b> (Connectivity) holds connectivity only, domain controllers get an <b>identity VNet</b>, platform operations a <b>management VNet</b>. Both are peered to the hub.`
-      : `IP Plan 5.x layout: these services are subnets of the hub VNet. Keep it for a hub that is already deployed this way; new designs should use their own VNets.`;
+    // the Management VNet's services can only be chosen while that VNet is ticked
+    const mgmtOn = $("#plat-management").checked;
+    $$("#card-services .svc-sub").forEach(el => { el.classList.toggle("dimmed", !mgmtOn); el.querySelector("input").disabled = !mgmtOn; });
     // group rows are rebuilt only when the group count changes (keeps typing focus)
     ["ns", "ew"].forEach(k => {
       const t = state.security[k];
@@ -713,6 +727,7 @@
     const effMode = (plan && plan.mode) || state.azure.mode;
     const forcedAuto = state.azure.mode === "reference" && effMode === "auto";
     $("#row-headroom").style.display = effMode === "auto" ? "" : "none";
+    $("#row-hubtight").style.display = effMode === "auto" ? "none" : "";      // Auto is already right-sized
     $$('input[name="az-mode"]').forEach(r => {
       const opt = r.closest(".seg-opt");
       if (!opt) return;
@@ -727,6 +742,8 @@
     // chained Azure Firewall (dual: pick the tier · single: no tier choice)
     const chained = (arch === "dual" || arch === "single") && state.security.azfwAdd;
     $("#azfw-add-block").hidden = !(arch === "dual" || arch === "single");
+    $("#row-ew-single").hidden = arch !== "dual";
+    $("#row-mgmt-oob").hidden = !(arch === "dual" || arch === "single");
     $("#azfw-add-arch").textContent = arch === "single" ? "single" : "dual";
     $("#azfw-tier-row").hidden = !(chained && arch === "dual");
     $("#azfw-chain-hint").hidden = !chained;
@@ -863,7 +880,7 @@
       statCard("Architecture", `<small>${esc(s.arch)}</small>`, hops.join(" · ") || "system routing only") +
       statCard("Hybrid", `<small>${esc(s.hybrid)}</small>`, `${s.onpremCount} on-prem prefix${s.onpremCount === 1 ? "" : "es"}`) +
       statCard("Hub VNet", plan.hub.prefixes.length ? `${fmt(plan.hub.declared)}<small> addrs</small>` : "-",
-        `<code>${esc(plan.hub.name)}</code>` + (plan.hub.prefixes.length > 1 ? ` · 3 × /19` : "") +
+        `<code>${esc(plan.hub.name)}</code>` + (plan.hub.tight ? ` · only the space in use` : "") +
         (plan.platformVnets && plan.platformVnets.length ? ` · + ${plan.platformVnets.length} platform VNet${plan.platformVnets.length === 1 ? "" : "s"}` : "")) +
       statCard("Spokes", String(s.totalSpokes), `region <code>${esc(s.region)}</code> · ${esc(s.mode === "reference" ? `v${V.ipPlan} layout` : "auto right-sized")}`, true);
   }
@@ -885,7 +902,7 @@
     $("#lz-plan").innerHTML =
       `<p class="hint">Every part of the landing zone and the VNet planned for it. CAF gives each platform function its own subscription and a VNet cannot span subscriptions, so each part that needs addresses gets its own VNet.</p>` +
       tbl(["Landing zone", "Part (CAF)", "VNet", "Address space", "Notes"], rows.map(r =>
-        `<tr class="${r.kind === "none" ? "row-reserved" : ""}"><td>${esc(r.zone)}</td><td><b>${esc(r.area)}</b></td><td class="mono">${esc(r.vnet)}${r.kind === "vnet" && r.area !== "Connectivity" ? " " + pill("platform", "info") : r.kind === "inhub" ? " " + pill("5.x", "neutral") : ""}</td><td class="mono">${esc(r.cidr)}</td><td class="muted">${noteHtml(r.note)}</td></tr>`).join(""));
+        `<tr class="${r.kind === "none" ? "row-reserved" : ""}"><td>${esc(r.zone)}</td><td><b>${esc(r.area)}</b></td><td class="mono">${esc(r.vnet)}${r.kind === "vnet" && r.area !== "Connectivity" ? " " + pill("platform", "info") : ""}</td><td class="mono">${esc(r.cidr)}</td><td class="muted">${noteHtml(r.note)}</td></tr>`).join(""));
   }
 
   /* platform VNets (connectivity-only hub): Identity and Management, peered to the hub */
@@ -915,13 +932,13 @@
     let html = `<p class="hint"><code>${esc(h.name)}</code> · <code>addressSpace.addressPrefixes</code> = ${h.prefixes.map(p => `<code>${p}</code>`).join(" + ")}, ${fmt(h.declared)} addresses declared, ${fmt(h.subnetted)} subnetted${plan.mode === "reference" ? " (remaining plan space stays unassigned per CAF, never declare an idle /16)" : ""}.</p>`;
 
     const sections = plan.mode === "reference"
-      ? (plan.layout === "minimal" ? [["conn", "Connectivity"]] : [["conn", "Connectivity"], ["shared", "Shared Services"], ["mgmt", "Management"]])
+      ? [["conn", "Connectivity"]]
       : [[null, null]];
     let rows = "";
     sections.forEach(([key, label], i) => {
       const subs = h.subnets.filter(s => !key || s.section === key);
       if (!subs.length) return;
-      if (key) rows += `<tr class="row-section"><td colspan="6">${label}, <span class="mono">${esc(h.sections[i] ? h.sections[i].cidr : "")}</span></td></tr>`;
+      if (key) rows += `<tr class="row-section"><td colspan="6">${label}, <span class="mono">${esc((h.sections.find(x => x.name === label) || {}).cidr || "not declared")}</span></td></tr>`;
       rows += subs.map(s =>
         `<tr class="${s.reserved ? "row-reserved" : ""}"><td>${esc(s.name)}${s.delegation ? ` <span class="muted">⌁ ${esc(s.delegation)}</span>` : ""}</td><td class="mono">${s.cidr}</td><td class="mono">${s.reserved ? "-" : fmt(s.usable)}</td><td>${esc(s.purpose)}</td><td class="mono">${esc(s.rt)}</td><td class="mono">${esc(s.nsg)}</td></tr>`
       ).join("");
@@ -949,7 +966,7 @@
             rows2 += `<tr><td class="mono">${esc(g.vmssName)}</td><td class="mono">dynamic <span class="muted">${g.extSubnet || t.extSubnet}</span></td><td class="mono">dynamic <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">dynamic</td><td class="mono">${g.hop.ip} <span class="muted">via VMSS profile</span></td></tr>`;
           } else {
             rows2 += g.instances.map(x =>
-              `<tr><td class="mono">${esc(x.name)}</td><td class="mono">${x.ext} <span class="muted">${g.extSubnet || t.extSubnet}</span></td><td class="mono">${x.int} <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">${x.mgmt || "-"}</td><td class="mono">${x.loopbacks.join(", ") || "-"}</td></tr>`).join("");
+              `<tr><td class="mono">${esc(x.name)}</td><td class="mono">${x.ext ? `${x.ext} <span class="muted">${g.extSubnet || t.extSubnet}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">${x.int} <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">${x.mgmt || "-"}</td><td class="mono">${x.loopbacks.join(", ") || "-"}</td></tr>`).join("");
           }
         });
       });
@@ -1166,13 +1183,9 @@
     if (plan.azfw && !plan.azfw.chain) {
       addChip(`Azure Firewall, ${plan.azfw.role}`, `private IP ${plan.azfw.ip}`, "", arch === "azfw" ? { egress: true, egName: "Azure Firewall" } : null);
     }
-    const minimalDg = plan.layout === "minimal";
-    const svcBits = (minimalDg
-      ? [state.services.dns && "DNS Resolver", state.services.bastion && "Bastion"]
-      : [state.services.dns && "DNS Resolver", state.services.dc && "AD DS", state.services.bastion && "Bastion", state.services.jump && "Jump", state.services.mon && "Monitor"]).filter(Boolean);
-    if (svcBits.length) addChip(minimalDg ? "Hub services" : "Shared services", svcBits.join(" · "));
-    const peHub = hubSubs.find(x => x.key === "pe");
-    if (state.services.pe && (peHub || !minimalDg)) addChip("Private Endpoints", peHub ? peHub.cidr : "");
+    /* the hub box lists only what lives in the hub; platform VNets are drawn on the right */
+    const svcBits = [state.services.dns && "DNS Resolver", state.services.bastion && "Bastion"].filter(Boolean);
+    if (svcBits.length) addChip("Hub services", svcBits.join(" · "));
 
     const chipH = (c) => 22 + c.subs.length * 12;
     const hubH = Math.max(80, 30 + chips.reduce((a, c) => a + chipH(c) + 8, 0) + 8);
@@ -1263,7 +1276,7 @@
       ${leftLines}${rightLines}
       <rect x="${hubX}" y="${hubY}" width="${hubW}" height="${hubH}" rx="10" class="dg-box dg-hub"><title>${esc(plan.hub.name)}, ${esc(plan.hub.prefixes.join(" + "))}</title></rect>
       <text x="${hubX + 14}" y="${hubY + 18}" class="dg-label">${esc(fitPx("Hub VNet · " + plan.hub.name, hubW - (arch === "dual" ? 130 : 100), CH_LABEL))}<title>${esc(plan.hub.name)}</title></text>
-      <text x="${hubX + hubW - 14}" y="${hubY + 18}" text-anchor="end" class="dg-sub">${arch === "dual" ? `<tspan class="dgc-ns">●</tspan> N-S <tspan class="dgc-ew">●</tspan> E-W` : esc(plan.hub.prefixes[0] || "") + (plan.hub.prefixes.length > 1 ? " +2" : "")}</text>
+      <text x="${hubX + hubW - 14}" y="${hubY + 18}" text-anchor="end" class="dg-sub">${arch === "dual" ? `<tspan class="dgc-ns">●</tspan> N-S <tspan class="dgc-ew">●</tspan> E-W` : esc(plan.hub.prefixes[0] || "") + (plan.hub.prefixes.length > 1 ? ` +${plan.hub.prefixes.length - 1}` : "")}</text>
       ${inner}${left}${right}
       ${nPlatDg ? `<text x="${spX + spW / 2}" y="${Math.max(16, spStart - 12)}" text-anchor="middle" class="dg-tiny">${esc(fitPx("platform VNets, peered to the hub", spW + 40, CH_TINY))}</text>` : ""}
       <text x="${spX + spW / 2}" y="${nPlatDg ? yOfSpoke(nPlatDg) - 10 : Math.max(16, spStart - 12)}" text-anchor="middle" class="dg-tiny">${esc(fitPx(`spokes, peered, ${arch !== "none" ? "transit via hub inspection" : "no transit"}`, spW + 40, CH_TINY))}</text>
@@ -1400,7 +1413,9 @@
     const archName = { dual: "Dual NVA tier", single: "Single NVA tier", azfw: "Azure Firewall", none: "No inspection" }[state.security.arch] || "";
     const hyb = [state.connectivity.expressRoute && "ER", state.connectivity.vpn && "VPN"].filter(Boolean).join(" + ") || "no gateway";
     const svcOn = Object.values(state.services).filter(Boolean).length;
-    $("#sum-hub").textContent = `${archName} · ${hyb} · ${svcOn} services${state.azure.layout === "minimal" ? "" : " · 5.x hub"}`;
+    const pfs = state.platform || {};
+    const nPlat = [pfs.identity !== false, pfs.management !== false, pfs.security === true].filter(Boolean).length;
+    $("#sum-hub").textContent = `${archName} · ${hyb} · ${nPlat} platform VNet${nPlat === 1 ? "" : "s"}`;
     const namedSp = (state.spokes || []).filter(s => String(s.name || "").trim());
     const nSandbox = namedSp.filter(s => s.type === "sandbox").length;
     const nSp = namedSp.length - nSandbox;
@@ -1425,7 +1440,8 @@
     if (!(s.arch === "dual" || s.arch === "single")) return false;
     const tierAdv = (t) => !!t && Array.isArray(t.groups) && (t.groups.length > 1 ||
       t.groups.some(g => (g.name || "").trim() || g.standalone || (g.names || []).some(x => (x || "").trim())));
-    return tierAdv(s.ns) || (s.arch === "dual" && tierAdv(s.ew)) || !!s.azfwAdd || s.azfwReserve === false;
+    return tierAdv(s.ns) || (s.arch === "dual" && tierAdv(s.ew)) || !!s.azfwAdd || s.azfwReserve === false ||
+      (s.arch === "dual" && !!s.ewSingleArm) || !!s.nvaMgmtOob;
   }
   function syncAdvanced() {
     const inUse = advancedInUse();
