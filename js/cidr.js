@@ -100,13 +100,62 @@
     { base: ipToInt("168.63.129.16"), prefix: 32, why: "Azure WireServer/DNS (168.63.129.16/32)" },
   ];
 
+  /** RFC 6598 shared address space, Azure treats it as private (VNet FAQ). */
+  const RFC6598 = { base: ipToInt("100.64.0.0"), prefix: 10 };
+
+  /** IETF-reserved ranges Azure does NOT list as prohibited, but which the
+      VNet FAQ says "might work but have undesirable side effects". Warn, don't block. */
+  const DISCOURAGED = [
+    { base: ipToInt("0.0.0.0"), prefix: 8, why: "\"this network\" (0.0.0.0/8, RFC 1122)" },
+    { base: ipToInt("240.0.0.0"), prefix: 4, why: "Class E reserved space (240.0.0.0/4)" },
+  ];
+
   function isRfc1918(base, prefix) {
     return RFC1918.some(r => contains(r.base, r.prefix, base, prefix));
+  }
+
+  function isRfc6598(base, prefix) {
+    return contains(RFC6598.base, RFC6598.prefix, base, prefix);
   }
 
   function forbiddenHit(base, prefix) {
     const hit = FORBIDDEN.find(f => overlaps(f.base, f.prefix, base, prefix));
     return hit ? hit.why : null;
+  }
+
+  function discouragedHit(base, prefix) {
+    const hit = DISCOURAGED.find(f => overlaps(f.base, f.prefix, base, prefix));
+    return hit ? hit.why : null;
+  }
+
+  /**
+   * Exact CIDR aggregation: merges contained blocks and aligned adjacent
+   * "buddy" blocks of equal size. Never widens, the result covers exactly
+   * the same addresses as the input (safe for UDR prefixes / NSG sources).
+   * blocks: [{ base, prefix }] → [{ base, prefix, cidr }] sorted by address.
+   */
+  function aggregate(blocks) {
+    let cur = (blocks || []).map(b => ({ base: b.base, prefix: b.prefix }));
+    let changed = true;
+    while (changed) {
+      changed = false;
+      cur.sort((a, b) => a.base - b.base || a.prefix - b.prefix);
+      const out = [];
+      for (const b of cur) {
+        const last = out[out.length - 1];
+        if (last && contains(last.base, last.prefix, b.base, b.prefix)) { changed = true; continue; }
+        if (last && last.prefix === b.prefix && last.prefix > 0 &&
+            last.base + sizeOf(last.prefix) === b.base &&
+            last.base % sizeOf(last.prefix - 1) === 0) {
+          out[out.length - 1] = { base: last.base, prefix: last.prefix - 1 };
+          changed = true;
+          continue;
+        }
+        out.push(b);
+      }
+      cur = out;
+    }
+    return cur.map(b => ({ base: b.base, prefix: b.prefix, cidr: cidr(b.base, b.prefix) }));
   }
 
   /**
@@ -129,7 +178,7 @@
 
   return {
     ipToInt, intToIp, parseCidr, cidr, sizeOf, lastAddr, contains, overlaps,
-    alignUp, prefixForSize, coveringPrefix, usable, isRfc1918, forbiddenHit,
-    allocate, fmt, RFC1918, FORBIDDEN,
+    alignUp, prefixForSize, coveringPrefix, usable, isRfc1918, isRfc6598, forbiddenHit,
+    discouragedHit, aggregate, allocate, fmt, RFC1918, RFC6598, FORBIDDEN, DISCOURAGED,
   };
 }));

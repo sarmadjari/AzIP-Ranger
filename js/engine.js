@@ -18,8 +18,8 @@
      dual, NS NVA tier + EW NVA tier (reference design)
               + optional Azure Firewall CHAINED into one tier
      single, one NVA tier inspects N-S and E-W
-     mixed, NVA takes one tier, Azure Firewall takes the other
      azfw, Azure Firewall only · none, no central inspection
+     (legacy "mixed" designs are migrated to dual + chained firewall)
 
    Tier deployment: { kind:"vm", count:1..8 } or { kind:"vmss",
    min, max }, VMSS is always behind the ILB (dynamic NIC IPs).
@@ -130,7 +130,6 @@
       connectivity: { expressRoute: true, vpn: true, routeServer: false },
       security: {
         arch: "dual",
-        mixedNvaRole: "ns",
         azfwAdd: false,
         azfwTier: "ns",
         azfwPos: 1,
@@ -180,8 +179,17 @@
     const fb = C.forbiddenHit(master.base, master.prefix);
     if (fb) { err("Forbidden range", `Azure supernet overlaps ${fb}, never usable in a private design (Section 2.2).`); plan.ok = false; return plan; }
     if (!C.isRfc1918(master.base, master.prefix)) {
-      warn("Non-RFC 1918 supernet",
-        "CAF requires RFC 1918 space (10/8, 172.16/12, 192.168/16) unless your organization owns this public range (Section 2.2).");
+      const odd = C.discouragedHit(master.base, master.prefix);
+      if (C.isRfc6598(master.base, master.prefix)) {
+        info("RFC 6598 shared address space",
+          "100.64.0.0/10 is treated as private address space in Azure, but CAF recommends RFC 1918 (10/8, 172.16/12, 192.168/16) first. Use it only when RFC 1918 space is exhausted or already in use on-premises (Section 2.2).");
+      } else if (odd) {
+        warn("IETF-reserved supernet",
+          `Azure supernet overlaps ${odd}. Azure does not list it as prohibited, but the Virtual Network FAQ warns that non-RFC 1918 reserved ranges "might work but have undesirable side effects". Use RFC 1918 space (Section 2.2).`);
+      } else {
+        warn("Non-RFC 1918 supernet",
+          "CAF requires RFC 1918 space (10/8, 172.16/12, 192.168/16) unless your organization owns this public range (Section 2.2).");
+      }
     }
     if (master.prefix > 22) {
       err("Supernet too small", `/${master.prefix} leaves no room for a hub plus spokes. Use /22 or larger (the v${V.ipPlan} reference uses /12).`);
@@ -202,7 +210,7 @@
           `${p.normalized} intersects the Azure supernet ${master.normalized}. CAF overlap gate fails, renumber, or NAT that site on the VPN gateway (Section 2.2).`);
         return;
       }
-      if (!C.isRfc1918(p.base, p.prefix)) {
+      if (!C.isRfc1918(p.base, p.prefix) && !C.isRfc6598(p.base, p.prefix)) {
         info(`On-prem "${name}" is public space`, "Acceptable only if your organization owns this range.");
       }
       onprem.push({ name, base: p.base, prefix: p.prefix, cidr: p.normalized });
@@ -237,15 +245,25 @@
     }
     plan.mode = mode;
 
-    const sec = state.security;
+    /* legacy "mixed" (NVA on one tier, Azure Firewall on the other) was
+       retired from the UI. Map it to the nearest current shape, dual-tier
+       NVA with the firewall chained into the tier it used to own, so old
+       design files behave identically in the browser, the CLI and tests.
+       Works on a copy: the caller's state object is never mutated.       */
+    const sec = Object.assign({}, state.security);
+    if (sec.arch === "mixed") {
+      sec.arch = "dual";
+      sec.azfwAdd = true;
+      sec.azfwTier = sec.mixedNvaRole === "ns" ? "ew" : "ns";
+      info("Legacy \"mixed\" architecture migrated",
+        `This design used the retired "mixed" option. It is planned as dual-tier NVA with Azure Firewall chained into the ${sec.azfwTier === "ew" ? "East-West" : "North-South"} tier (Section 20). Re-save the design to keep the new shape.`);
+    }
     const svc = state.services;
-    const arch = ["dual", "single", "mixed", "azfw", "none"].includes(sec.arch) ? sec.arch : "dual";
+    const arch = ["dual", "single", "azfw", "none"].includes(sec.arch) ? sec.arch : "dual";
 
     /* ── 3.1 · inspection engines per traffic class ──────────── */
-    const mixedRole = sec.mixedNvaRole === "ew" ? "ew" : "ns";
     let nsEngine, ewEngine;
     if (arch === "dual" || arch === "single") { nsEngine = "nva"; ewEngine = "nva"; }
-    else if (arch === "mixed") { nsEngine = mixedRole === "ns" ? "nva" : "azfw"; ewEngine = mixedRole === "ew" ? "nva" : "azfw"; }
     else if (arch === "azfw") { nsEngine = "azfw"; ewEngine = "azfw"; }
     else { nsEngine = "none"; ewEngine = "none"; }
 
@@ -255,8 +273,8 @@
                 : sec.azfwAdd && arch === "single" ? "fw" : null;
 
     const azfwDeployed = nsEngine === "azfw" || ewEngine === "azfw" || !!chain;
-    const wantNSNVA = (arch === "dual" || arch === "single") || (arch === "mixed" && mixedRole === "ns");
-    const wantEWNVA = arch === "dual" || (arch === "mixed" && mixedRole === "ew");
+    const wantNSNVA = arch === "dual" || arch === "single";
+    const wantEWNVA = arch === "dual";
     const isNVA = wantNSNVA || wantEWNVA;
 
     const nsCfg = normTier(sec.ns, sec.nsCount, sec.nsMode);
@@ -268,7 +286,6 @@
     let tierLabel = {
       dual: "Dual-tier NVA (NS + EW)",
       single: "Single-tier NVA",
-      mixed: mixedRole === "ns" ? "NVA (N-S) + Azure Firewall (E-W)" : "Azure Firewall (N-S) + NVA (E-W)",
       azfw: "Azure Firewall Premium",
       none: "No central inspection",
     }[arch];
@@ -301,7 +318,7 @@
     const azfwPurpose = azfwDeployed
       ? (chain === "fw" ? "Azure Firewall (chained in front of the NVA tier)"
         : chain ? `Azure Firewall (chained into ${chain === "ns" ? "North-South egress" : "East-West"})`
-        : arch === "mixed" ? `Azure Firewall (${mixedRole === "ns" ? "East-West" : "North-South"} engine)` : "Azure Firewall")
+        : "Azure Firewall")
       : "Azure Firewall (reserved exit ramp)";
 
     const cat = [];
@@ -377,14 +394,18 @@
         res.items.forEach(p => { S[p.key] = p; });
         if (res.end > sBase + 8192) {
           err(`${sd.name} section /19 exhausted`,
-            `The ${sd.name} section needs ${C.fmt(res.end - sBase)} addresses but ${sd.cidr} holds 8,192, too many chain-segment subnets. Reduce chained NVA groups (each needs a dedicated /24, Section 20).`);
+            `The ${sd.name} section needs ${C.fmt(res.end - sBase)} addresses but ${sd.cidr} holds 8,192, too many chain-segment subnets. Reduce chained NVA groups (each needs a dedicated /24, Section 19).`);
         }
         hub.sections.push({ name: sd.name, cidr: sd.cidr });
         hub.prefixes.push(sd.cidr);
         hub.declared += 8192;
       });
     } else {
-      const items = cat.filter(c => c.active).map(c => ({ key: c.key, prefix: c.prefix }));
+      /* largest block first (stable within a size): every subnet then lands
+         on its own alignment boundary with zero padding in between, so the
+         free space stays one contiguous tail the hub can grow into        */
+      const items = cat.filter(c => c.active).map(c => ({ key: c.key, prefix: c.prefix }))
+        .sort((a, b) => a.prefix - b.prefix);
       if (!items.length) {
         info("Empty hub", "No hub components selected, only spoke pools will be planned.");
       }
@@ -415,6 +436,7 @@
       });
       if (isActive) hub.subnetted += C.sizeOf(c.prefix);
     });
+    if (mode === "auto") hub.subnets.sort((a, b) => a.base - b.base);   // list in address order
     plan.hub = hub;
 
     const hubEnd = mode === "reference" ? regionBase + 65536 : hub.autoEnd;
@@ -479,13 +501,13 @@
         const vipOff = own === internal ? 100 + (ladder++) : 100;
         if (vipOff > 254) {
           err(`${label} tier VIP ladder exhausted`,
-            `Group ${gi + 1} ("${display}") would need VIP .${vipOff} in ${intName}; the base subnet ladder holds at most 155 co-resident groups (.100–.254). Remove standalone groups (Section 20.2).`);
+            `Group ${gi + 1} ("${display}") would need VIP .${vipOff} in ${intName}; the base subnet ladder holds at most 155 co-resident groups (.100–.254). Remove standalone groups (Section 19.2).`);
           return;
         }
         let nOff = nextNic(ownKey);
         if (!vmss && nOff + cfg.count - 1 >= 100) {
           err(`${label} tier static NIC range exhausted (${ownName})`,
-            `"${display}" needs static NICs .${nOff}–.${nOff + cfg.count - 1}, but statics must stay below .100 (the VIP), max 96 static NICs per subnet. Convert the group to VMSS (dynamic NICs) (Section 20.2).`);
+            `"${display}" needs static NICs .${nOff}–.${nOff + cfg.count - 1}, but statics must stay below .100 (the VIP), max 96 static NICs per subnet. Convert the group to VMSS (dynamic NICs) (Section 19.2).`);
           return;
         }
         const vip = C.intToIp(own.base + vipOff);
@@ -540,7 +562,7 @@
       if (chainedG.length > 1) {
         const hops = chainedG.map((g, i) => `${i + 1}. ${g.display} (${g.hop.ip} in ${g.intName})`).join(" → ");
         info(`${label} tier, chained NVA groups (UDR cascade)`,
-          `Traffic order: ${hops} → ${key === "ew" ? "destination (VNet)" : key === "fw" ? "destination / Internet" : "Internet"}. Workload route tables target only the entry hop (${g0.hop.ip}); each segment's OWN subnet route table steers inspected traffic to the next hop at the Azure fabric layer (guest-OS next hops toward a same-subnet VIP are not honored by Azure, Section 20). Every group SNATs to its forwarding NIC so each segment stays flow-symmetric (Section 6.7).`);
+          `Traffic order: ${hops} → ${key === "ew" ? "destination (VNet)" : key === "fw" ? "destination / Internet" : "Internet"}. Workload route tables target only the entry hop (${g0.hop.ip}); each segment's OWN subnet route table steers inspected traffic to the next hop at the Azure fabric layer (guest-OS next hops toward a same-subnet VIP are not honored by Azure, Section 19). Every group SNATs to its forwarding NIC so each segment stays flow-symmetric (Section 6.7).`);
       }
       const solos = groups.filter(g => g.standalone);
       if (solos.length) {
@@ -557,14 +579,6 @@
     } else if (arch === "single") {
       const t = buildTier("fw", "Inspection", "ILB-FW-Outbound", "nsext", "nsint", FW_INT, nsCfg, "All inspected traffic (N-S + E-W)");
       nsHop = ewHop = t && t.hop;
-    } else if (arch === "mixed") {
-      if (mixedRole === "ns") {
-        const t = buildTier("ns", "North-South", "ILB-NS-Outbound", "nsext", "nsint", "Subnet-NS-Internal", nsCfg, "Outbound to Internet (NVA)");
-        nsHop = t && t.hop; ewHop = azfwHop;
-      } else {
-        const t = buildTier("ew", "East-West", "ILB-EW-Outbound", "ewext", "ewint", "Subnet-EW-Internal", ewCfg, "East-West inspection (NVA)");
-        ewHop = t && t.hop; nsHop = azfwHop;
-      }
     } else if (arch === "azfw") {
       nsHop = ewHop = azfwHop;
     }
@@ -574,7 +588,7 @@
       tiers.forEach(t => t.instances.forEach(inst => { inst.mgmt = mi <= 254 ? C.intToIp(S.nvam.base + mi) : null; mi++; }));
       if (mi - 4 > 251) {
         err("Subnet-NVA-Management exhausted",
-          `${mi - 4} static management NICs exceed the 251 usable addresses of the /24 (Section 20.2). Convert groups to VMSS (dynamic mgmt NICs).`);
+          `${mi - 4} static management NICs exceed the 251 usable addresses of the /24 (Section 19.2). Convert groups to VMSS (dynamic mgmt NICs).`);
       }
     }
 
@@ -593,7 +607,7 @@
       ip: azfwHop.ip,
       chain, chainPos: chain ? chainPos : null,
       role: chain ? `Chained, ${chain === "ns" ? "North-South" : chain === "ew" ? "East-West" : "single tier"}, hop ${chainPos} of ${chainLast}`
-        : arch === "azfw" ? "N-S + E-W" : (mixedRole === "ns" ? "East-West" : "North-South"),
+        : "N-S + E-W",
     } : null;
     plan.nsHop = egressHop; plan.ewHop = lateralHop;
 
@@ -642,16 +656,12 @@
       if (n > 3) {
         warn(`${k === "ns" ? "North-South" : k === "ew" ? "East-West" : "Inspection"} chain depth ${n} exceeds the accepted 2–3`,
           "Per the HA-NVA guidance, chains beyond 2–3 elements add latency, an ILB and a failure domain per hop. Merge same-function groups (scale instances, not groups)" +
-          (k !== "ew" ? ", or prefer Gateway Load Balancer for transparent North-South insertion when the vendor supports it (Section 20.3)." : " (Section 20.3)."));
+          (k !== "ew" ? ", or prefer Gateway Load Balancer for transparent North-South insertion when the vendor supports it (Section 19.3)." : " (Section 19.3)."));
       }
     });
     if (azfwDeployed && ewEngine === "azfw") {
       info("Azure Firewall east-west SNAT",
         "By default Azure Firewall does not SNAT RFC 1918 traffic. For the ILB-symmetry-free spoke↔spoke pattern set Private IP ranges = 255.255.255.255/32 (always SNAT) on the Firewall Policy (Section 6.5).");
-    }
-    if (arch === "mixed") {
-      info("Mixed inspection plane",
-        `Only one AzureFirewallSubnet exists per VNet, so the firewall exclusively serves the ${mixedRole === "ns" ? "East-West" : "North-South"} role; the NVA tier keeps the ${mixedRole === "ns" ? "North-South" : "East-West"} role. Both engines see complete sessions because each traffic class keeps a single inspection point.`);
     }
     if (arch === "none") {
       warn("No central egress path",
@@ -868,11 +878,38 @@
     const hasMgmt = svc.mgmt;
     const va = "Virtual Appliance";
 
+    /* Platform blocks steered through inspection from hub-side tables.
+       Reference mode: the Shared / Management /19 sections (stable anchors).
+       Auto mode: ONLY the subnets that actually host those services,
+       aggregated exactly, never the whole hub prefix. Microsoft: a route
+       for the whole hub VNet on the GatewaySubnet sends the gateways' own
+       intra-subnet control traffic to the firewall and can disrupt the
+       gateway; a UDR overlapping the GatewaySubnet range is unsupported. */
+    const catByKey = {};
+    cat.forEach(c => { catByKey[c.key] = c; });
+    const liveBlocks = (keys) => C.aggregate(keys
+      .filter(k => S[k] && catByKey[k] && catByKey[k].active)
+      .map(k => ({ base: S[k].base, prefix: catByKey[k].prefix })));
+    const sharedBlocks = mode === "reference" ? (hasShared ? [{ cidr: sharedCidr }] : []) : liveBlocks(sharedKeys);
+    const mgmtBlocks = mode === "reference" ? (hasMgmt ? [{ cidr: mgmtCidr }] : []) : (hasMgmt ? liveBlocks(["auto", "backup", "update"]) : []);
+    const blockRoutes = (label, blocks, to, type) => blocks.map((b, i) =>
+      route(blocks.length > 1 ? `${label}-${i + 1}` : label, b.cidr, type || va, type === "Virtual Network" ? "-" : to));
+    const sharedRoutes = (to, type) => blockRoutes("To-SharedServices", sharedBlocks, to, type);
+    const mgmtRoutes = (to, type) => blockRoutes("To-Management", mgmtBlocks, to, type);
+    /* NVA management subnet: on-prem admin sessions must enter through the
+       same inspector their replies return through (RT-NVA-Mgmt sends
+       To-OnPremises to the East-West hop). Without this route the forward
+       leg rides the intra-VNet system route while the reply is steered into
+       the inspector, a one-sided flow a stateful firewall drops.          */
+    const nvaMgmtRoutes = (to) => (isNVA && S.nvam ? [route("To-NVA-Mgmt", S.nvam.cidr, va, to)] : []);
+    const sharedSrc = sharedBlocks.map(b => b.cidr).join(", ");
+    const mgmtSrcBlocks = mgmtBlocks.map(b => b.cidr).join(", ");
+
     const onpremRoutes = (hop) => onprem.map((o, i) =>
       route(onprem.length > 1 ? `To-OnPremises-${i + 1}` : "To-OnPremises", o.cidr, va, `${hop.ip} (${hop.label})`));
 
     /** one exact-prefix route per spoke VNet, equal prefix ties beat the
-        peering system route (F1). Scales to ~400 routes per table (1,000
+        peering system route. Scales to ~400 routes per table (1,000
         with AVNM-managed route tables).                                  */
     const perSpoke = (toStr, type) => allAllocs.map(a =>
       route(`To-${a.nameBase}`, a.cidr, type || va, type === "Virtual Network" ? "-" : toStr));
@@ -916,10 +953,11 @@
       if (wantGw) {
         const r = [];
         r.push(...perSpoke(ewTo));
-        if (hasShared) r.push(route("To-SharedServices", sharedCidr || hubRouteCidr, va, ewTo));
-        if (hasMgmt && mgmtCidr) r.push(route("To-Management", mgmtCidr, va, ewTo));
+        r.push(...sharedRoutes(ewTo), ...mgmtRoutes(ewTo), ...nvaMgmtRoutes(ewTo));
         rts.push({ name: "RT-GatewaySubnet", appliesTo: "GatewaySubnet", bgp: "Enabled", required: true, routes: r,
-          note: "On-prem traffic arriving via VPN/ER is steered through the East-West inspector before reaching spokes or platform services. One route per spoke with the spoke's EXACT prefix, an equal-prefix UDR overrides the peering system route, a /14 summary would not (F1, Section 7.0). 0.0.0.0/0 is NOT permitted here; BGP propagation must stay enabled." });
+          note: "On-prem traffic arriving via VPN/ER is steered through the East-West inspector before reaching spokes or platform services. One route per spoke with the spoke's EXACT prefix, an equal-prefix UDR overrides the peering system route, a /14 summary would not (Section 7.0). " +
+                (isNVA && S.nvam ? "To-NVA-Mgmt keeps on-prem admin sessions to the NVA management subnet symmetric with the replies RT-NVA-Mgmt steers back through the inspector (Section 7.7). " : "") +
+                "Platform routes name only the subnets that host platform services, never the whole hub VNet or the GatewaySubnet's own range, which would capture the gateways' control traffic. 0.0.0.0/0 is NOT permitted here; BGP propagation must stay enabled." });
       }
 
       {
@@ -929,10 +967,18 @@
         if (S.bastion && svc.bastion) r.push(route("To-Bastion-Direct", S.bastion.cidr, "Virtual Network", "-"));
         directReturnSubnets.forEach((cidr2, i) =>
           r.push(route(i === 0 ? "To-NVA-Internal-Direct" : `To-NVA-Internal-Direct-${i + 1}`, cidr2, "Virtual Network", "-")));
+        /* Azure Firewall instances answer from their own addresses inside
+           AzureFirewallSubnet whenever the firewall SNATs (DNAT publishing,
+           always-SNAT east-west, application rules). Those replies must go
+           straight back to the owning instance: the hub-prefix route would
+           hand them to the firewall VIP instead, the asymmetric-routing
+           mistake Microsoft documents for whole-hub-prefix spoke UDRs.    */
+        if (azfwDeployed && S.azfw) r.push(route("To-AzureFirewall-Direct", S.azfw.cidr, "Virtual Network", "-"));
         rts.push({ name: "RT-Spoke-Workloads", appliesTo: `every spoke subnet, instantiated per spoke as rt-<spoke>-<env>-${region}`, bgp: "Disabled", routes: r,
-          note: (mode === "reference" ? "To-Hub-* use the hub VNet's EXACT declared prefixes so the UDRs tie-break over the peering system routes and traffic is actually inspected (F1); To-Hub-Plan keeps the /16 as an inspected black-hole for unassigned hub space (Section 3.0). " : "To-Hub matches the hub VNet's declared prefix exactly so the UDR overrides the peering route (F1). ") +
+          note: (mode === "reference" ? "To-Hub-* use the hub VNet's EXACT declared prefixes so the UDRs tie-break over the peering system routes and traffic is actually inspected; To-Hub-Plan keeps the /16 as an inspected black-hole for unassigned hub space (Section 3.0). " : "To-Hub matches the hub VNet's declared prefix exactly so the UDR overrides the peering route. ") +
                 "To-Bastion-Direct keeps Bastion session returns off the inspection path (Bastion→VM traffic arrives direct, a steered return would be asymmetric and dropped). " +
-                (ewEngine === "nva" ? "To-NVA-Internal-Direct* let SNAT/DNAT return traffic reach the specific NVA instance directly, preventing asymmetry in active-active scenarios (Section 7.1)." : "Azure Firewall return traffic needs no direct route, the platform handles symmetry.") });
+                (directReturnSubnets.length ? "To-NVA-Internal-Direct* let SNAT/DNAT return traffic reach the specific NVA instance directly, preventing asymmetry in active-active scenarios (Section 7.1). " : "") +
+                (azfwDeployed && S.azfw ? "To-AzureFirewall-Direct does the same for Azure Firewall: replies to firewall-SNAT'd flows go straight to the owning firewall instance instead of being steered to the firewall VIP by the hub-prefix route (Section 20)." : "") });
       }
 
       /* ── Azure Firewall chain-slot route table ── */
@@ -949,19 +995,19 @@
             ? [
                 route("To-Internet-via-NVA", "0.0.0.0/0", va, to),
                 ...perSpoke(to),
-                ...(hasShared ? [route("To-SharedServices", sharedCidr || hubRouteCidr, va, to)] : []),
-                ...(hasMgmt && mgmtCidr ? [route("To-Management", mgmtCidr, va, to)] : []),
+                ...sharedRoutes(to), ...mgmtRoutes(to),
                 ...(svc.pe && S.pe ? [route("To-HubPE", S.pe.cidr, va, to)] : []),
+                ...nvaMgmtRoutes(to),
                 ...onprem.map((o, i) => route(onprem.length > 1 ? `To-OnPremises-${i + 1}` : "To-OnPremises", o.cidr, va, to)),
               ]
             : [
                 ...perSpoke(to),
-                ...(hasShared ? [route("To-SharedServices", sharedCidr || hubRouteCidr, va, to)] : []),
-                ...(hasMgmt && mgmtCidr ? [route("To-Management", mgmtCidr, va, to)] : []),
+                ...sharedRoutes(to), ...mgmtRoutes(to),
                 ...(svc.pe && S.pe ? [route("To-HubPE", S.pe.cidr, va, to)] : []),
+                ...nvaMgmtRoutes(to),
                 ...onprem.map((o, i) => route(onprem.length > 1 ? `To-OnPremises-${i + 1}` : "To-OnPremises", o.cidr, va, to)),
               ],
-          note: `Chain hop ${chainPos}: the firewall's own subnet route table forwards to ${nxt ? nxt.label : "the next group"} (hop ${chainPos + 1}), fabric-routed, no appliance tricks. Spoke routes use exact prefixes to override peering routes (F1). BGP propagation disabled. AzureFirewallManagementSubnet must keep Azure-managed routing (no UDR).`,
+          note: `Chain hop ${chainPos}: the firewall's own subnet route table forwards to ${nxt ? nxt.label : "the next group"} (hop ${chainPos + 1}), fabric-routed, no appliance tricks. Spoke routes use exact prefixes to override peering routes. BGP propagation disabled. AzureFirewallManagementSubnet must keep Azure-managed routing (no UDR).`,
         });
       } else if (chain) {
         info("Azure Firewall is the last chain hop",
@@ -970,13 +1016,12 @@
             : "No RT-AzureFirewallSubnet needed, the firewall egresses to Internet natively (SNAT to its public IP). The preceding group's chain-segment route table steers internet-bound traffic to the firewall's private IP.");
       }
 
-      /* ── North-South tier (dual / mixed-ns): per-segment cascade ── */
+      /* ── North-South tier (dual): per-segment cascade ── */
       if (nsEngine === "nva" && arch !== "single" && nsTierObj) {
         rts.push({ name: "RT-NS-External", appliesTo: FW_EXT, bgp: "Disabled", routes: [
           ...perSpoke(tierNsTo),
-          ...(hasShared ? [route("To-SharedServices", sharedCidr || hubRouteCidr, va, tierNsTo)] : []),
-          ...(hasMgmt && mgmtCidr ? [route("To-Management", mgmtCidr, va, tierNsTo)] : []),
-        ], note: "Defensive cascade, not a loop: a stray internal-destined packet egressing the external NIC is re-entered at the chain entry for inspection. Exact spoke prefixes, summaries would lose to peering routes (F1, Section 7.2)." });
+          ...sharedRoutes(tierNsTo), ...mgmtRoutes(tierNsTo),
+        ], note: "Defensive cascade, not a loop: a stray internal-destined packet egressing the external NIC is re-entered at the chain entry for inspection. Exact spoke prefixes, summaries would lose to peering routes (Section 7.2)." });
 
         const nsElems = chainElems("ns");
         nsChainedG.forEach(g => {
@@ -988,8 +1033,8 @@
             name: rtName, appliesTo: g.intName, bgp: "Disabled",
             routes: nxt ? [route("To-NextChainHop", "0.0.0.0/0", va, `${nxt.hop.ip} (${nxt.hop.label})`)] : [],
             note: nxt
-              ? `Chain segment ${p + 1}: inspected internet-bound traffic continues to ${nxt.label} (fabric-routed per-subnet UDR, Section 20). Returns toward Azure clients use specific destinations and bypass this 0.0.0.0/0 via LPM.`
-              : "Last chain segment: internet-bound replies leave via the external NIC using system routing, no 0.0.0.0/0 here, and no To-Spokes route: deliveries toward spokes use the peering system routes directly; a route back into the East-West ILB would create one-sided flows that a stateful inspector drops (F1 fix, Section 7.3). Kept (empty) so BGP propagation stays disabled on the subnet.",
+              ? `Chain segment ${p + 1}: inspected internet-bound traffic continues to ${nxt.label} (fabric-routed per-subnet UDR, Section 19). Returns toward Azure clients use specific destinations and bypass this 0.0.0.0/0 via LPM.`
+              : "Last chain segment: internet-bound replies leave via the external NIC using system routing, no 0.0.0.0/0 here, and no To-Spokes route: deliveries toward spokes use the peering system routes directly; a route back into the East-West ILB would create one-sided flows that a stateful inspector drops (Section 7.3). Kept (empty) so BGP propagation stays disabled on the subnet.",
           });
         });
       }
@@ -998,16 +1043,16 @@
       if (ewEngine === "nva" && arch !== "single" && ewTierObj) {
         rts.push({ name: "RT-EW-External", appliesTo: "Subnet-EW-External", bgp: "Disabled", routes: [
           ...perSpoke(null, "Virtual Network"),
-          ...(hasShared ? [route("To-SharedServices", sharedCidr || hubRouteCidr, "Virtual Network", "-")] : []),
+          ...sharedRoutes(null, "Virtual Network"),
           route("To-Internet", "0.0.0.0/0", va, nsTo),
         ], note: "Virtual Network next-hops prevent the EW sandwich loop (Section 7.4). No data-plane traffic on this NIC in the current design." });
 
         const ewElems = chainElems("ew");
         const lateralPrefixes = (to) => [
           ...perSpoke(to),
-          ...(hasShared ? [route("To-SharedServices", sharedCidr || hubRouteCidr, va, to)] : []),
-          ...(hasMgmt && mgmtCidr ? [route("To-Management", mgmtCidr, va, to)] : []),
+          ...sharedRoutes(to), ...mgmtRoutes(to),
           ...(svc.pe && S.pe ? [route("To-HubPE", S.pe.cidr, va, to)] : []),
+          ...nvaMgmtRoutes(to),
           ...onprem.map((o, i) => route(onprem.length > 1 ? `To-OnPremises-${i + 1}` : "To-OnPremises", o.cidr, va, to)),
         ];
 
@@ -1025,12 +1070,12 @@
             if (nxt && S.ewintfwd) {
               rts.push({ name: "RT-EW-Forward", appliesTo: "Subnet-EW-Forward", bgp: "Disabled",
                 routes: lateralPrefixes(`${nxt.hop.ip} (${nxt.hop.label})`),
-                note: `Group 1's forward subnet: inspected lateral traffic continues to ${nxt.label} via fabric-routed UDRs (exact spoke prefixes override peering, F1/Section 20). Kept separate from the client-facing subnet so forward steering can never capture group 1's return traffic.` });
+                note: `Group 1's forward subnet: inspected lateral traffic continues to ${nxt.label} via fabric-routed UDRs (exact spoke prefixes override peering, Section 19.5). Kept separate from the client-facing subnet so forward steering can never capture group 1's return traffic.` });
             }
           } else if (nxt) {
             rts.push({ name: `RT-EW-Internal-${g.chainIdx}`, appliesTo: g.intName, bgp: "Disabled",
               routes: lateralPrefixes(`${nxt.hop.ip} (${nxt.hop.label})`),
-              note: `Chain segment ${p + 1}: inspected lateral traffic continues to ${nxt.label} (fabric-routed per-subnet UDR, Section 20). Returns toward the previous segment use hub-internal destinations and are delivered by system routes.` });
+              note: `Chain segment ${p + 1}: inspected lateral traffic continues to ${nxt.label} (fabric-routed per-subnet UDR, Section 19). Returns toward the previous segment use hub-internal destinations and are delivered by system routes.` });
           } else {
             rts.push({ name: `RT-EW-Internal-${g.chainIdx}`, appliesTo: g.intName, bgp: "Enabled", routes: [
               ...spokesPrefixes.map((p2, i) => route(spokesPrefixes.length > 1 ? `To-Spokes-${i + 1}` : "To-Spokes", p2, "Virtual Network", "-")),
@@ -1044,16 +1089,16 @@
       if (arch === "single" && nsTierObj) {
         rts.push({ name: "RT-FW-External", appliesTo: FW_EXT, bgp: "Disabled", routes:
           perSpoke(ewTo),
-          note: "Defensive: internal-destined packets leaking out the external NIC are steered back through the chain entry for inspection. Exact spoke prefixes (F1)." });
+          note: "Defensive: internal-destined packets leaking out the external NIC are steered back through the chain entry for inspection. Exact spoke prefixes." });
 
         const fwElems = chainElems("fw");
         const fwChainedG = nsTierObj.groups.filter(g => !g.standalone);
         const allPrefixes = (to) => [
           route("To-Internet-Chain", "0.0.0.0/0", va, to),
           ...perSpoke(to),
-          ...(hasShared ? [route("To-SharedServices", sharedCidr || hubRouteCidr, va, to)] : []),
-          ...(hasMgmt && mgmtCidr ? [route("To-Management", mgmtCidr, va, to)] : []),
+          ...sharedRoutes(to), ...mgmtRoutes(to),
           ...(svc.pe && S.pe ? [route("To-HubPE", S.pe.cidr, va, to)] : []),
+          ...nvaMgmtRoutes(to),
           ...onprem.map((o, i) => route(onprem.length > 1 ? `To-OnPremises-${i + 1}` : "To-OnPremises", o.cidr, va, to)),
         ];
         fwChainedG.forEach(g => {
@@ -1068,12 +1113,12 @@
             if (nxt && S.nsintfwd) {
               rts.push({ name: "RT-FW-Forward", appliesTo: "Subnet-FW-Forward", bgp: "Disabled",
                 routes: allPrefixes(`${nxt.hop.ip} (${nxt.hop.label})`),
-                note: `Group 1's forward subnet: all inspected traffic continues to ${nxt.label} via fabric-routed UDRs (Section 20).` });
+                note: `Group 1's forward subnet: all inspected traffic continues to ${nxt.label} via fabric-routed UDRs (Section 19).` });
             }
           } else if (nxt) {
             rts.push({ name: `RT-FW-Internal-${g.chainIdx}`, appliesTo: g.intName, bgp: "Disabled",
               routes: allPrefixes(`${nxt.hop.ip} (${nxt.hop.label})`),
-              note: `Chain segment ${p + 1}: continues to ${nxt.label} (fabric-routed per-subnet UDR, Section 20).` });
+              note: `Chain segment ${p + 1}: continues to ${nxt.label} (fabric-routed per-subnet UDR, Section 19).` });
           } else {
             rts.push({ name: `RT-FW-Internal-${g.chainIdx}`, appliesTo: g.intName, bgp: "Enabled", routes: [
               ...spokesPrefixes.map((p2, i) => route(spokesPrefixes.length > 1 ? `To-Spokes-${i + 1}` : "To-Spokes", p2, "Virtual Network", "-")),
@@ -1089,7 +1134,7 @@
           route("To-Internet", "0.0.0.0/0", va, nsTo),
           ...onpremRoutes(lateralHop),
         ], note: (svc.dns ? "DNS Resolver egress transits the firewall, it must explicitly allow outbound endpoint → Internet:53 and → on-prem DNS:53, or resolution fails silently (Section 3.2.2). " : "") +
-                 "One exact-prefix route per spoke, a /14 summary would lose to the peering routes and silently bypass inspection (F1, Section 7.6)." });
+                 "One exact-prefix route per spoke, a /14 summary would lose to the peering routes and silently bypass inspection (Section 7.6)." });
       }
 
       if (isNVA) {
@@ -1097,7 +1142,7 @@
           route("To-Internet", "0.0.0.0/0", va, nsTo),
           ...onpremRoutes(lateralHop),
           ...perSpoke(ewTo),
-        ], note: "Management plane is inspected like any platform flow. If the vendor requires out-of-band management independent of the data-plane NVAs, remove 0.0.0.0/0 and document the exception (Section 7.7)." });
+        ], note: "Management plane is inspected like any platform flow. If the vendor requires out-of-band management independent of the data-plane NVAs, remove 0.0.0.0/0 and document the exception (Section 7.7). On-prem admin sessions stay symmetric because RT-GatewaySubnet carries the matching To-NVA-Mgmt route: both directions cross the same inspector." });
       }
 
       if (hasMgmt) {
@@ -1174,7 +1219,7 @@
       const nsDst = nsInSubs.join(", ");
       const intRules = [rule(100, "AllowFromSpokes", "Inbound", spokesSrc, nsDst, "Any", "Any", "Allow")];
       let prio = 110;
-      if (hasShared) { intRules.push(rule(prio, "AllowFromSharedServices", "Inbound", sharedCidr || platformSrc, nsDst, "Any", "Any", "Allow")); prio += 10; }
+      if (hasShared) { intRules.push(rule(prio, "AllowFromSharedServices", "Inbound", sharedSrc, nsDst, "Any", "Any", "Allow")); prio += 10; }
       if (nsInSubs.length > 1) {
         intRules.push(rule(115, "AllowFromChainSegments", "Inbound", nsDst, nsDst, "Any", "Any", "Allow"));
       }
@@ -1193,14 +1238,14 @@
       intRules.push(ALLOW_LB, DENY_IN);
       nsgs.push({ name: intName, appliesTo: nsInNames.join(", "),
         note: (arch === "single" ? "Entry point for all inspected traffic (ILB VIP lives here). " : "") +
-              (nsInSubs.length > 1 ? "AllowFromChainSegments permits the fabric-routed hop-to-hop legs between chain-segment subnets (forward legs are new inbound flows at each hop; returns ride NSG flow state) (Section 20)." : ""),
+              (nsInSubs.length > 1 ? "AllowFromChainSegments permits the fabric-routed hop-to-hop legs between chain-segment subnets (forward legs are new inbound flows at each hop; returns ride NSG flow state) (Section 19)." : ""),
         rules: intRules });
     }
 
     if (wantEWNVA && S.ewext && S.ewint) {
       const ewExtRules = [
         rule(100, "AllowFromSpokes", "Inbound", spokesSrc, S.ewext.cidr, "Any", "Any", "Allow"),
-        ...(hasShared ? [rule(110, "AllowFromSharedServices", "Inbound", sharedCidr || platformSrc, S.ewext.cidr, "Any", "Any", "Allow")] : []),
+        ...(hasShared ? [rule(110, "AllowFromSharedServices", "Inbound", sharedSrc, S.ewext.cidr, "Any", "Any", "Allow")] : []),
         ...(nsEngine === "nva" && S.nsext && S.nsint ? [rule(120, "AllowFromNS", "Inbound", pairCidr(S.nsext, S.nsint), S.ewext.cidr, "Any", "Any", "Allow")] : []),
         rule(130, "AllowFromPlatform", "Inbound", platformSrc, S.ewext.cidr, "Any", "Any", "Allow"),
         ALLOW_LB, DENY_IN,
@@ -1217,13 +1262,13 @@
           rule(100, "AllowFromEWExternal", "Inbound", S.ewext.cidr, ewDst, "Any", "Any", "Allow"),
           rule(110, "AllowFromSpokes", "Inbound", spokesSrc, ewDst, "Any", "Any", "Allow"),
           ...(ewInSubs.length > 1 ? [rule(115, "AllowFromChainSegments", "Inbound", ewDst, ewDst, "Any", "Any", "Allow")] : []),
-          ...(hasShared ? [rule(120, "AllowFromSharedServices", "Inbound", sharedCidr || platformSrc, ewDst, "Any", "Any", "Allow")] : []),
+          ...(hasShared ? [rule(120, "AllowFromSharedServices", "Inbound", sharedSrc, ewDst, "Any", "Any", "Allow")] : []),
           ...(chain === "ew" && S.azfw ? [rule(125, "AllowFromAzureFirewall", "Inbound", S.azfw.cidr, ewDst, "Any", "Any", "Allow")] : []),
           rule(130, "AllowFromPlatform", "Inbound", platformSrc, ewDst, "Any", "Any", "Allow"),
           ALLOW_LB, DENY_IN,
         ],
         note: (ewHop && ewHop.kind === "ilb" ? `${ewHop.label} (${ewHop.ip}) is the single entry point for all East-West inspection, spokes and platform must be allowed in (Section 9.5). ` : "") +
-              (ewInSubs.length > 1 ? "AllowFromChainSegments makes the hop-to-hop legs between chain-segment subnets explicit (also covered by AllowFromPlatform; kept narrow for auditability) (Section 20)." : ""),
+              (ewInSubs.length > 1 ? "AllowFromChainSegments makes the hop-to-hop legs between chain-segment subnets explicit (also covered by AllowFromPlatform; kept narrow for auditability) (Section 19)." : ""),
       });
     }
 
@@ -1236,7 +1281,7 @@
       }
       if (svc.mon && S.mon) r.push(rule(110, "AllowMonitoring", "Inbound", master.normalized, S.mon.cidr, "443", "TCP", "Allow"));
       if (svc.kv && S.kv) {
-        const kvSrcs = [ewSnatRange, sharedCidr || platformSrc, hasMgmt ? mgmtCidr : null].filter(Boolean).join(", ");
+        const kvSrcs = [ewSnatRange, sharedSrc, mgmtSrcBlocks].filter(Boolean).join(", ");
         r.push(rule(115, "AllowKeyVaultPE", "Inbound", kvSrcs, S.kv.cidr, "443", "TCP", "Allow"));
       }
       if (bastionRule) r.push(bastionRule);
@@ -1246,7 +1291,7 @@
       nsgs.push({
         name: "NSG-SharedServices", appliesTo: [svc.dc && "DomainControllers", svc.mon && "Monitoring", svc.kv && "KeyVault"].filter(Boolean).map(s => "Subnet-" + s).join(", "),
         note: (svc.dc ? "Full AD port set incl. UDP Kerberos/DNS, RPC mapper + dynamic range, Global Catalog and W32Time, and on-prem sources, or DC replication/logons break (Section 9.6). Restrict the dynamic RPC range only if DCs pin a static port. " : "") +
-              (svc.kv && S.kv ? "AllowKeyVaultPE (F5 fix): spoke clients arrive post-SNAT from the East-West inspector, hub/management clients intra-VNet; without it the custom DenyAllInbound left Key Vault private endpoints unreachable on 443. Requires privateEndpointNetworkPolicies = Enabled on the subnet." : ""),
+              (svc.kv && S.kv ? "AllowKeyVaultPE: spoke clients arrive post-SNAT from the East-West inspector, hub/management clients intra-VNet; without it the custom DenyAllInbound left Key Vault private endpoints unreachable on 443. Requires privateEndpointNetworkPolicies = Enabled on the subnet." : ""),
         rules: r,
       });
     }
@@ -1306,12 +1351,12 @@
       const r = [];
       if (totalSpokes > 0) r.push(rule(90, "AllowFromOwnSpoke", "Inbound", "<own spoke VNet CIDR>", "Subnet-PE", "443", "TCP", "Allow"));
       if (ewSnatRange) r.push(rule(100, "AllowFromInspection-SNAT", "Inbound", ewSnatRange, "Subnet-PE", "443", "TCP", "Allow"));
-      if (hasShared) r.push(rule(110, "AllowFromSharedServices", "Inbound", sharedCidr || platformSrc, "Subnet-PE", "443", "TCP", "Allow"));
+      if (hasShared) r.push(rule(110, "AllowFromSharedServices", "Inbound", sharedSrc, "Subnet-PE", "443", "TCP", "Allow"));
       onprem.forEach((o, i) => r.push(rule(120 + i, `AllowFromOnPrem${onprem.length > 1 ? "-" + (i + 1) : ""}`, "Inbound", o.cidr, "Subnet-PE", "443", "TCP", "Allow")));
       r.push(DENY_IN);
       nsgs.push({
         name: "NSG-PrivateEndpoints", appliesTo: "Hub + spoke PE subnets",
-        note: "Rule 90 (F3 fix) exists only on the per-spoke instantiation, with that spoke's own VNet CIDR substituted: intra-spoke traffic to the spoke's own private endpoints stays on the VNet system route (the spoke's own prefix is more specific than any UDR), arrives UN-SNAT'd, and was previously denied at 4096. Omit rule 90 on the hub PE subnet. Rule 100 matches the post-SNAT source, the LAST East-West chain element's internal range (Section 11.3/Section 20). Extend ports beyond 443 per service (e.g., 1433 for SQL PEs). Requires privateEndpointNetworkPolicies = Enabled. On-prem → HUB PE is intentionally direct (rule 120); on-prem → SPOKE PE arrives post-SNAT via rule 100.",
+        note: "Rule 90 exists only on the per-spoke instantiation, with that spoke's own VNet CIDR substituted: intra-spoke traffic to the spoke's own private endpoints stays on the VNet system route (the spoke's own prefix is more specific than any UDR), arrives UN-SNAT'd, and was previously denied at 4096. Omit rule 90 on the hub PE subnet. Rule 100 matches the post-SNAT source, the LAST East-West chain element's internal range (Section 11.3/Section 19). Extend ports beyond 443 per service (e.g., 1433 for SQL PEs). Requires privateEndpointNetworkPolicies = Enabled. On-prem → HUB PE is intentionally direct (rule 120); on-prem → SPOKE PE arrives post-SNAT via rule 100.",
         rules: r,
       });
     }
@@ -1388,7 +1433,7 @@
         { name: "VNet peerings on the hub", value: `${peerings} / 500`, status: totalSpokes > 499 ? "err" : totalSpokes >= 400 ? "warn" : "ok", note: `${totalSpokes} spoke peering${totalSpokes === 1 ? "" : "s"}${plan.region2 ? " + 1 reserved for the future Region-2 hub-hub peering (Section 2.1)" : ""}, binding platform constraint, practical ceiling ≈ 499 spokes per regional hub (Section 15.4)` },
         conn.expressRoute ? { name: "ER prefixes advertised to on-prem", value: `${erPrefixes} / 1,000`, status: erPrefixes > 1000 ? "err" : erPrefixes > 800 ? "warn" : "ok", note: `${hub.prefixes.length} hub prefix${hub.prefixes.length > 1 ? "es" : ""} + 1 per spoke, keep spokes single-prefix, or summarise with the gateway's Advertised Gateway Prefixes (summarizedGatewayPrefixes) (Section 15.4)` } : null,
         { name: "UDRs per route table (max)", value: `${maxRoutes} / ${maxRoutes > 400 ? "1,000 (AVNM)" : "400"}`, status: maxRoutes > 1000 ? "err" : maxRoutes > 400 ? "warn" : "ok",
-          note: "Per-spoke exact-prefix routes (F1) grow hub-side tables by 1 route per spoke, default 400 UDRs/table, 1,000 with AVNM-managed route tables (Section 15.4)" },
+          note: "Per-spoke exact-prefix routes grow hub-side tables by 1 route per spoke, default 400 UDRs/table, 1,000 with AVNM-managed route tables (Section 15.4)" },
         ...tiers.flatMap(t => {
           const bySub = new Map();
           t.groups.forEach(g => {
@@ -1404,7 +1449,7 @@
             const cap = C.usable(24);
             return { name: `${t.label}, ${subName} capacity`, value: `${need} / ${cap} IPs`,
                      status: need > cap || statics > 96 ? "err" : need > cap * 0.8 || statics > 76 ? "warn" : "ok",
-                     note: `${gs.length} group${gs.length === 1 ? "" : "s"}: ${statics} static NICs (max 96, .4–.99) + ${vips} ILB VIP${vips === 1 ? "" : "s"} + ${dyn} VMSS dynamic NICs (Section 20.2)` };
+                     note: `${gs.length} group${gs.length === 1 ? "" : "s"}: ${statics} static NICs (max 96, .4–.99) + ${vips} ILB VIP${vips === 1 ? "" : "s"} + ${dyn} VMSS dynamic NICs (Section 19.2)` };
           });
         }),
         ...pools.filter(p => p.allocs.length || mode === "reference").map(p => {
@@ -1428,5 +1473,14 @@
     return plan;
   }
 
-  return { buildPlan, defaultState };
+  /* hasErrors: any ERR-level finding. Consumers (UI exports, CLI) must not
+     emit artifacts from a plan that carries errors, even when it still
+     renders (e.g. allocations that no longer fit the supernet).        */
+  function buildPlanChecked(state) {
+    const plan = buildPlan(state);
+    plan.hasErrors = plan.msgs.some(m => m.level === "err");
+    return plan;
+  }
+
+  return { buildPlan: buildPlanChecked, defaultState };
 }));

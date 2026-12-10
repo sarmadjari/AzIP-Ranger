@@ -1,0 +1,143 @@
+{
+  "tool": "azip-ranger",
+  "version": 2,
+  "savedAt": "2026-06-11T20:48:16.307Z",
+  "state": {
+    "azure": {
+      "cidr": "10.0.0.0/12",
+      "region": "westeurope",
+      "mode": "reference",
+      "reserveRegion2": true,
+      "headroom": true
+    },
+    "onprem": [
+      {
+        "id": 1,
+        "name": "HQ / Datacenter",
+        "cidr": "192.168.0.0/16"
+      }
+    ],
+    "connectivity": {
+      "expressRoute": true,
+      "vpn": true,
+      "routeServer": false
+    },
+    "security": {
+      "arch": "dual",
+      "azfwAdd": true,
+      "azfwTier": "ew",
+      "azfwPos": 3,
+      "ns": {
+        "groups": [
+          {
+            "kind": "vm",
+            "count": 2,
+            "min": 2,
+            "max": 4,
+            "name": "",
+            "names": [],
+            "standalone": false
+          },
+          {
+            "kind": "vm",
+            "count": 2,
+            "min": 2,
+            "max": 4,
+            "name": "",
+            "names": []
+          },
+          {
+            "kind": "vm",
+            "count": 2,
+            "min": 2,
+            "max": 4,
+            "name": "",
+            "names": []
+          },
+          {
+            "kind": "vm",
+            "count": 2,
+            "min": 2,
+            "max": 4,
+            "name": "",
+            "names": []
+          }
+        ]
+      },
+      "ew": {
+        "groups": [
+          {
+            "kind": "vm",
+            "count": 2,
+            "min": 2,
+            "max": 4,
+            "name": "",
+            "names": [],
+            "standalone": false
+          },
+          {
+            "kind": "vm",
+            "count": 2,
+            "min": 2,
+            "max": 4,
+            "name": "",
+            "names": []
+          },
+          {
+            "kind": "vm",
+            "count": 2,
+            "min": 2,
+            "max": 4,
+            "name": "",
+            "names": []
+          }
+        ]
+      },
+      "azfwReserve": true,
+      "azfwMgmt": true
+    },
+    "services": {
+      "bastion": true,
+      "dns": true,
+      "dc": true,
+      "mon": true,
+      "kv": true,
+      "jump": true,
+      "pe": true,
+      "mgmt": true,
+      "ddos": true
+    },
+    "spokes": [
+      {
+        "id": 1,
+        "name": "crm",
+        "env": "prod",
+        "size": "M"
+      },
+      {
+        "id": 2,
+        "name": "erp",
+        "env": "prod",
+        "size": "M"
+      },
+      {
+        "id": 3,
+        "name": "analytics",
+        "env": "prod",
+        "size": "L"
+      },
+      {
+        "id": 4,
+        "name": "crm",
+        "env": "dev",
+        "size": "S"
+      },
+      {
+        "id": 5,
+        "name": "crm",
+        "env": "test",
+        "size": "S"
+      }
+    ]
+  }
+}

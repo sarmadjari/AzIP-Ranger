@@ -55,7 +55,7 @@
       lines.push(`### NVA Inventory\n`);
       plan.nva.tiers.forEach(t => {
         if (t.groups.length > 1) {
-          lines.push(`**${t.label} tier chain**: ${t.groups.map((g, i) => `${i + 1}. ${g.display} (${g.hop.ip})`).join(" → ")}, workload route tables target only the entry hop; each segment's OWN subnet route table steers inspected traffic to the next hop (fabric-routed UDR cascade, Section 20), and every group SNATs to its forwarding NIC.\n`);
+          lines.push(`**${t.label} tier chain**: ${t.groups.map((g, i) => `${i + 1}. ${g.display} (${g.hop.ip})`).join(" → ")}, workload route tables target only the entry hop; each segment's OWN subnet route table steers inspected traffic to the next hop (fabric-routed UDR cascade, Section 19), and every group SNATs to its forwarding NIC.\n`);
         }
         t.groups.forEach((g, gi) => {
           const pos = t.groups.length > 1 ? ` (chain ${gi === 0 ? "entry" : "hop " + (gi + 1)})` : "";

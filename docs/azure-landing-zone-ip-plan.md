@@ -1,9 +1,19 @@
 # Azure Landing Zone – IP Addressing Scheme & Network Security Design
 
 ## Document Control
-- **Version:** 5.2
+- **Version:** 5.3
 - **Created:** 2025-07-04
-- **Last updated:** 2026-06-14
+- **Last updated:** 2026-12-10
+
+## Document set
+
+The IP Plan is **one specification published as three files**. Section numbers are global: "Section 12.7" means the same section wherever it is cited, in these files, in the [Network Design Guide](azure-landing-zone-network-design-guide.md) and in AzIP-Ranger's notes.
+
+| File | Sections | Read it when |
+|---|---|---|
+| **IP Plan: reference** (this file) | 1, 1.1, 2–11, 14–16, 19–25 | You need an address, a subnet, a route, an NSG rule or a limit |
+| [IP Plan: rationale & governance](azure-landing-zone-ip-plan-rationale.md) | 1.2, 12, 13 | You need to know why: CAF/ALZ alignment, deviation register, platform constraints, policy guardrails, traffic flows |
+| [IP Plan: runbook](azure-landing-zone-ip-plan-runbook.md) | 17, 18 | You are deploying or troubleshooting |
 
 ---
 
@@ -38,43 +48,7 @@ Behaviour, sizing constraints, and supported features vary significantly by SKU.
 
 ### 1.2 CAF / Azure Landing Zone Alignment
 
-This design is the **network topology and connectivity design area** of an Azure Landing Zone, aligned explicitly with the Cloud Adoption Framework pages: [What is an Azure landing zone?](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/landing-zone/), [Design principles](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/landing-zone/design-principles), [Network topology and connectivity](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/landing-zone/design-area/network-topology-and-connectivity), [Define an Azure network topology](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/define-an-azure-network-topology), [Traditional Azure networking topology](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/traditional-azure-networking-topology), and [Plan for IP addressing](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing).
-
-#### 1.2.1 Topology Decision Record: why traditional hub-and-spoke, not Virtual WAN
-
-Per *Define an Azure network topology*, the traditional customer-managed topology is the right fit when **all** of the following hold, and they do here:
-
-| CAF criterion (traditional topology) | This design |
-|---|---|
-| Resources in one (or a few) Azure regions; no full-mesh global transit needed | Single region today; two-region template defined (Section 2.1) |
-| Fewer than ~30 IPsec site-to-site tunnels per region | ExpressRoute is the primary hybrid path; VPN is backup only |
-| Full control and granularity over routing policy | The entire design is granular UDR + NSG control (Sections 7-9) |
-| Dependency on centralized NVAs and granular routing | Dual-tier NS/EW third-party NVAs are the security core |
-
-**Re-evaluation triggers** (migrate to a Virtual WAN-based topology when any becomes true): hub-and-spoke needed across **more than two** Azure regions with global transit between landing zones; **> 30** branch sites needing native IPsec termination / large-scale SD-WAN integration; or required **VPN ↔ ExpressRoute transitive routing** at a scale where hub Route Server + NVA management overhead exceeds the value of full control.
-
-#### 1.2.2 Subscription & management-group mapping (ALZ reference architecture)
-
-VNets cannot span subscriptions; peering crosses them. The mapping below follows the ALZ conceptual architecture (Platform vs Application landing zones; Connectivity / Corp / Online management groups):
-
-| ALZ construct | What lands there in this design |
-|---|---|
-| **Connectivity subscription** (Platform LZ, Connectivity MG) | The **Hub VNet** and everything in it: GatewaySubnet (ER/VPN gateways), Route Server, reserved Azure Firewall subnets, Bastion, NS/EW NVAs + ILBs, NVA management, Hub PE subnet, Shared-Services and Management /19 sections, **DNS Private Resolver + every `privatelink.*` Private DNS zone**, and the **single DDoS Network Protection plan**. |
-| **Identity** (Platform LZ) | The AD DS Domain Controllers (Subnet-DomainControllers `10.0.33.0/24`). CAF permits DCs either in the central hub ("If necessary, also deploy Active Directory domain controllers and DNS servers", traditional-topology page) or in a dedicated Identity-subscription VNet peered to the hub. **This design keeps them in the hub VNet** for DNS/latency simplicity; if your operating model requires Identity-subscription ownership, carve a peered Identity VNet from the platform-growth space (Section 2) and move `10.0.33.0/24` semantics there, routes/NSGs in this document transfer unchanged. |
-| **Management subscription** (Platform LZ) | The PaaS management estate (Log Analytics, Azure Automation accounts, Recovery Services vaults, Update Manager). Their **network touchpoints**: private endpoints and any management VMs, live in the hub's Management /19 subnets (Section 3.3), which physically sit in the Connectivity subscription because they share the Hub VNet. |
-| **Corp management group** (Application LZs) | Every Prod/Dev/Test **spoke VNet** in this plan: internal-facing, hub-routed, no direct Internet exposure. One application landing zone (subscription) per workload **per environment**, vended with a spoke from the Section 4 pools. |
-| **Online management group** (Application LZs) | Public-facing workloads. Pattern: an Online spoke peers to the hub like any Corp spoke for east-west/egress, but its **inbound** L7 path is its own **Application Gateway (with WAF) deployed inside the spoke**: per CAF, L7 inbound NVAs are *not* shared hub services (Section 5 inbound note). Azure Front Door fronts multi-region/global entry. |
-| **Policy inheritance** | Spokes inherit ALZ policy assignments from their MG (Corp/Online); Section 12.7 lists the network guardrails this document expects as policy-as-code. |
-
-#### 1.2.3 Design-principles alignment & deviation register
-
-| ALZ design principle | How this design implements it |
-|---|---|
-| **Subscription democratization** | Spokes are vended per workload per environment from pre-planned, non-overlapping pools using the **T-shirt catalog** (Section 4.1.1) and IPAM API integration (Section 4.4), application teams self-serve address space without platform-team bottlenecks. |
-| **Policy-driven governance** | Network invariants are enforced as Azure Policy + Terraform plan gates, not tribal knowledge: Section 12.7 catalog + the fact-check report's Section L checks. |
-| **Single control and management plane** | Everything here is ARM-native (VNets, UDRs, NSGs, peering, DNS) managed via IaC (AVM Terraform/Bicep); **Azure Virtual Network Manager** is the sanctioned at-scale option for peering/security-admin configuration, and **Network Watcher network insights/topology** for monitoring, no custom portals. |
-| **Application-centric service model** | One spoke = one application landing zone; environments (Dev/Test/Prod) are separated by **subscription + spoke pool**, identical NSG/RT semantics across environments (Section 4.2/Section 4.2.1) so promotion testing exercises production security behaviour. |
-| **Azure-native design alignment** | **Documented deviation**: third-party NVAs are used instead of Azure Firewall for NS/EW inspection (vendor feature requirements: TLS inspection depth, vendor SD-WAN integration, existing operational expertise). The native exit ramp is pre-provisioned, `AzureFirewallSubnet` + `AzureFirewallManagementSubnet` are reserved (Section 3.1) and Section 6.5/Section 12.3 already document Azure Firewall SNAT/UDR behaviour, so replacing NVAs with Azure Firewall Premium is a routing cut-over, not a re-design. |
+Kept in the companion file **[IP Plan: rationale & governance](azure-landing-zone-ip-plan-rationale.md)**: topology decision record (1.2.1), subscription and management-group mapping (1.2.2), design-principles alignment (1.2.3) and the deviation register (1.2.4).
 
 ---
 
@@ -88,7 +62,7 @@ VNets cannot span subscriptions; peering crosses them. The mapping below follows
 | **Region 1** | `10.0.0.0/13` | Primary region (this document) |
 | ├─ Platform Landing Zone | `10.0.0.0/16` | Hub VNet sections, shared services, management (Section 3) |
 | ├─ Reserved, Platform growth | `10.1.0.0/16`, `10.2.0.0/15` | Held contiguous with the Platform /16 so platform expansion (second hub VNet, Identity VNet per Section 1.2.2, or hub address-space additions) summarises as `10.0.0.0/14` without renumbering. Do not assign to spokes. |
-| └─ Application Landing Zones | `10.4.0.0/14` | Spoke pools, Prod, Dev, Test (Section 4) |
+| └─ Application Landing Zones | `10.4.0.0/14` | Spoke pools by size, Medium/Large and Small (Section 4) |
 | **Region 2 (reserved)** | `10.8.0.0/13` | Secondary region, deploy with the **identical internal template** (Platform `10.8.0.0/16`, growth `10.9.0.0/16` + `10.10.0.0/15`, spokes `10.12.0.0/14`). |
 | Region 3+ | *(new block required)* | The /12 is fully consumed by two regions. Allocate the next region from a **new, non-overlapping** RFC 1918 block (e.g., `10.16.0.0/12`) reserved in IPAM (Section 4.4) before any Region-3 work begins. |
 
@@ -101,7 +75,7 @@ VNets cannot span subscriptions; peering crosses them. The mapping below follows
 
 ### 2.2 Address-space hygiene (CAF hard rules)
 
-- **RFC 1918 only.** Never assign, route, or NAT-translate into: `224.0.0.0/4` (multicast), `255.255.255.255/32` (broadcast), `127.0.0.0/8` (loopback), `169.254.0.0/16` (link-local), `168.63.129.16/32` (Azure internal DNS / WireServer). Never use public IP ranges your organization does not own.
+- **RFC 1918 first.** Azure also treats the RFC 6598 shared space `100.64.0.0/10` as private ([Virtual Network FAQ](https://learn.microsoft.com/en-us/azure/virtual-network/virtual-networks-faq#what-address-ranges-can-i-use-in-my-virtual-networks)); use it only when RFC 1918 space is exhausted or already in use on-premises (AzIP-Ranger accepts it with an informational finding, and warns on other IETF-reserved ranges such as `0.0.0.0/8` and `240.0.0.0/4`, which Azure does not prohibit but which "might work but have undesirable side effects"). Never assign, route, or NAT-translate into: `224.0.0.0/4` (multicast), `255.255.255.255/32` (broadcast), `127.0.0.0/8` (loopback), `169.254.0.0/16` (link-local), `168.63.129.16/32` (Azure internal DNS / WireServer). Never use public IP ranges your organization does not own.
 - **On-prem overlap gate (pre-deployment)**: validate that `<on-prem-supernet>` (and every individually advertised on-prem prefix) does **not** intersect `10.0.0.0/12`. If a legacy/acquired site overlaps unavoidably, the sanctioned escape hatch is **NAT on the VPN gateway** (GA on standalone VPN Gateway and Virtual WAN) for that site only, do not renumber the Azure side around one site.
 - **Address-space changes are online operations**: a VNet's address space can be extended after creation without outage; each existing peering then requires a **resync** ([update peering address space](https://learn.microsoft.com/en-us/azure/virtual-network/update-virtual-network-peering-address-space)). This is the designed growth mechanism for the Hub VNet (Section 3.0), budget the resync into the change window for environments with hundreds of spoke peerings.
 - **IPv4 exhaustion levers** (only if the /12 ever runs short): CAF's [nonroutable landing-zone spoke pattern + Private Link service](https://learn.microsoft.com/en-us/azure/architecture/networking/guide/internet-protocol-version-4-exhaustion) lets new spokes reuse overlapping space and expose services via Private Link, adopt per-workload, never retrofit onto routed spokes.
@@ -114,6 +88,8 @@ This design is **IPv4-only by decision**, re-evaluated per workload: the platfor
 
 ## 3. Platform Landing Zone (`10.0.0.0/16` allocation)
 
+### 3.0 Hub VNet address space
+
 > **CAF, Hub VNet address space**: the Hub VNet address space is **not** the full `/16`. [Plan for IP addressing](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing) is explicit: *"Don't create large virtual networks like `/16`. It ensures that IP address space isn't wasted."* The `10.0.0.0/16` block is the Platform Landing Zone **plan-level allocation**, but the **Hub VNet is declared with exactly three address prefixes**: the three sections actually in use:
 >
 > | Hub VNet `addressSpace.addressPrefixes` | Section |
@@ -124,7 +100,9 @@ This design is **IPv4-only by decision**, re-evaluated per workload: the platfor
 >
 > **24,576 addresses declared**: every subnet in Sections 3.1-3.3 falls inside these prefixes (all 21 subnets ⊂ the three /19s). The remaining `10.0.96.0–10.0.255.255` stays **plan-reserved, unassigned**: either a fourth `/19` prefix is *added to the Hub VNet online* when needed (address-space extension is a no-outage operation; each spoke peering then needs a resync, Section 2.2), or it seeds a separate platform VNet (e.g., the Identity VNet option in Section 1.2.2).
 >
-> **Side-effects**: (a) the ER/VPN gateway advertises **3 hub prefixes** to on-prem (budgeted in Section 15.4); (b) the `VirtualNetwork` NSG service tag for hub NICs narrows to the declared prefixes, no functional change, every rule in Section 9/Section 11 uses literal CIDRs; (c) `RT-Spoke-Workloads`' `To-Hub 10.0.0.0/16 → 10.0.5.100` route is **deliberately kept as the /16 supernet**: UDR prefixes need not match VNet space, and any packet to the unassigned 10.0.96.0+ range is steered to the EW NVA and dropped there (an inspected black-hole, preferable to falling through to the Internet default route).
+> **Side-effects**: (a) the ER/VPN gateway advertises **3 hub prefixes** to on-prem (budgeted in Section 15.4); (b) the `VirtualNetwork` NSG service tag for hub NICs narrows to the declared prefixes, no functional change, every rule in Section 9/Section 11 uses literal CIDRs; (c) `RT-Spoke-Workloads` steers hub-bound traffic with **three exact `/19` routes**, one per declared prefix, because only an equal-prefix UDR beats the peering system route (Section 7.1); a fourth route, `To-Hub-Plan 10.0.0.0/16 → 10.0.5.100`, is kept as an inspected black-hole so packets to the unassigned `10.0.96.0`+ range are dropped at the EW NVA instead of falling through to the Internet default route.
+>
+> **Sizing honesty**: three `/19`s are far more than the hub uses today (Section 15.2). That is a recorded trade-off, deviation D-3 in Section 1.2.4: stable anchors and three fixed ExpressRoute prefixes, against CAF's advice to keep VNets small. Declaring each section tighter and extending online later is equally valid.
 
 ### 3.1 Connectivity Hub (`10.0.0.0/19`)
 
@@ -211,11 +189,13 @@ Both DNS Resolver subnets are associated with `RT-Platform-Workloads` (Section 7
 
 ### 4.1 Spoke Allocation
 
-| Environment | CIDR | Spoke Size | Max Spokes |
+| Pool | CIDR | Spoke size | Max spokes |
 |-------------|------|------------|------------|
-| Production | `10.4.0.0/15` | /22 (1,024 IPs) | 128 |
-| Development | `10.6.0.0/16` | /24 (256 IPs) | 256 |
-| Test/QA | `10.7.0.0/16` | /24 (256 IPs) | 256 |
+| Medium / Large | `10.4.0.0/15` | Medium `/22` (1,024 IPs) bottom-up, Large `/20` (4,096 IPs) top-down | 128 Medium or 32 Large |
+| Small | `10.6.0.0/16` | Small `/24` (256 IPs) | 256 |
+| Small (overflow) | `10.7.0.0/16` | Small `/24`, used when the first Small pool is full | 256 |
+
+> **Pools are by size, not by environment.** Production, development, test and every other environment are labels carried in the VNet name and tags (Section 22.1): a production Small spoke and a development Small spoke sit side by side in the Small pool. Environment isolation comes from subscriptions, NSGs and the inspection tier, not from the address block. Revisions up to 5.2 labelled these pools Production / Development / Test; the allocation rule itself is unchanged.
 
 #### 4.1.1 T-shirt sizing catalog (CAF subscription-vending pattern)
 
@@ -223,9 +203,9 @@ Both DNS Resolver subnets are associated with `RT-Platform-Workloads` (Section 7
 
 | Size | Prefix | Addresses | Pool | Template | Allocation rule |
 |------|--------|-----------|------|----------|-----------------|
-| **Small** | `/24` | 256 | Dev `10.6.0.0/16` and Test `10.7.0.0/16` | Section 4.2.1 | Sequential from the bottom of the environment's /16 |
-| **Medium** (default for Production) | `/22` | 1,024 | Prod `10.4.0.0/15` | Section 4.2 | Sequential **bottom-up** from `10.4.0.0/22` |
-| **Large** | `/20` | 4,096 | Prod `10.4.0.0/15` (same pool) | Section 4.2 applied per-/22 quarter, or workload-defined (AKS CNI, AVS, big data) | **Top-down** from `10.5.240.0/20`, descending, each Large consumes a **/20-aligned run of four contiguous /22 slots** |
+| **Small** | `/24` | 256 | Small `10.6.0.0/16`, then overflow `10.7.0.0/16` | Section 4.2.1 | Sequential from the bottom of the Small pool |
+| **Medium** (default for Production) | `/22` | 1,024 | Medium/Large `10.4.0.0/15` | Section 4.2 | Sequential **bottom-up** from `10.4.0.0/22` |
+| **Large** | `/20` | 4,096 | Medium/Large `10.4.0.0/15` (same pool) | Section 4.2 applied per-/22 quarter, or workload-defined (AKS CNI, AVS, big data) | **Top-down** from `10.5.240.0/20`, descending, each Large consumes a **/20-aligned run of four contiguous /22 slots** |
 
 > **Why two-pointer allocation works**: every /20 boundary inside `10.4.0.0/15` coincides with a multiple of four /22 slots (4 × 1,024 = 4,096), so Medium spokes growing bottom-up and Large spokes growing top-down never fragment each other; the pools meet in the middle. Capacity trade-off is linear: each Large displaces exactly 4 Mediums (pure-Medium max = 128; pure-Large max = 32). First Large = `10.5.240.0/20`, second = `10.5.224.0/20`, and so on, alignment verified computationally.
 
@@ -243,9 +223,9 @@ Both DNS Resolver subnets are associated with `RT-Platform-Workloads` (Section 7
 
 > **Spoke /22 utilisation**: The five subnets above consume 512 of the 1,024 addresses in the /22. The upper /23 (offsets +512 through +1023) is **reserved for future expansion** (e.g., additional tiers, dedicated AKS node pools, Private Endpoint growth). Effective usable host count across the five subnets is **487** (512 − 5 subnets × 5 Azure-reserved addresses), not the 1,019 a single flat /22 subnet would give, see Section 16.
 
-### 4.2.1 Dev/Test Spoke Template (`/24`)
+### 4.2.1 Small Spoke Template (`/24`)
 
-The /22 template **cannot** be applied to Dev (`10.6.0.0/16`) and Test (`10.7.0.0/16`) spokes: its five subnets alone span 512 addresses, double a /24. The standard /24 carve is:
+The /22 template **cannot** be applied to Small spokes: its five subnets alone span 512 addresses, double a /24. The standard /24 carve is:
 
 | Subnet | CIDR Offset | Size | Purpose | Route Table | NSG |
 |--------|-------------|------|---------|-------------|-----|
@@ -254,7 +234,7 @@ The /22 template **cannot** be applied to Dev (`10.6.0.0/16`) and Test (`10.7.0.
 | Subnet-PrivateEndpoints | +128 | /27 | Private Endpoints | RT-Spoke-Workloads | NSG-Spoke-PE |
 | Subnet-Reserved | +160 | /27 + /26 (`+192`) | Future use | - | - |
 
-> Dev/Test collapses web+app into one tier (cost/scale realities of non-prod) while keeping the **same NSG and route-table objects** as production so promotion testing exercises identical security semantics. If a dev workload genuinely needs the full 3-tier layout, allocate it a production-pattern /22 from the reserved platform-growth space instead of overstuffing a /24.
+> Small spokes collapse web+app into one tier (the usual shape of dev/test and small production workloads) while keeping the **same NSG and route-table objects** as Medium spokes, so promotion testing exercises identical security semantics. A workload that needs the full 3-tier layout requests a Medium (`/22`) instead of overstuffing a /24.
 
 ### 4.3 Hub-Spoke VNet Peering Configuration
 
@@ -296,9 +276,9 @@ Address allocation is an **API-driven step inside subscription vending**, not a 
 
 | Requirement | Implementation in this design |
 |---|---|
-| Centralized inventory & overlap prevention | Deploy **[Azure IPAM](https://azure.github.io/ipam)** (open-source, Azure-native, Entra ID auth, REST API) in the Management subscription. Seed it with the Section 2 regional /13 template; it auto-discovers actual VNet utilization tenant-wide. |
+| Centralized inventory & overlap prevention | Run one IPAM with an API as the source of truth. Two CAF-aligned options: **[Azure Virtual Network Manager IPAM](https://learn.microsoft.com/en-us/azure/virtual-network-manager/concept-ip-address-management)** (native and generally available: address pools, automatic non-overlapping allocation to VNets, static CIDR reservations for on-prem and other non-Azure ranges, usage monitoring) or the open-source **[Azure IPAM](https://azure.github.io/ipam)** (Entra ID auth, REST API, tenant-wide discovery). Seed either with the Section 2 regional /13 template: one root pool per region, child pools for the Section 4.1 spoke pools, static reservations for the platform blocks, platform growth and every on-prem prefix. |
 | Request sizing | Application teams request by **T-shirt size** (Section 4.1.1) through the vending pipeline; the pipeline maps S/M/L → pool → next slot per the Section 4.1.1 allocation rules. |
-| IaC integration | The vending pipeline calls the IPAM **reservation API** before `terraform plan` (Terraform external/HTTP data source or Bicep deployment script) and injects the reserved CIDR into the spoke module, no human picks an address. The fact-check report's Section L gates then validate the result. |
+| IaC integration | The vending pipeline calls the IPAM **reservation API** before `terraform plan` (Terraform external/HTTP data source or Bicep deployment script) and injects the reserved CIDR into the spoke module, no human picks an address. With AVNM IPAM the VNet simply allocates from its pool at creation. Plan-time checks in the pipeline (overlap, pool membership, single prefix) then validate the result. |
 | Structure | Organize IPAM blocks by **region → environment → workload archetype** mirroring Section 2/Section 4 exactly, so the inventory *is* this document's tables, live. |
 | Decommissioning | Workload offboarding **releases the reservation** in the same pipeline run that destroys the spoke; freed /22 and /24 slots return to their pool's free list (the two-pointer Large/Medium scheme in Section 4.1.1 stays fragmentation-free because releases re-enter the correct end). |
 
@@ -332,7 +312,7 @@ Each NVA has **two data-plane NICs** (External + Internal) **plus a separate out
 
 #### 6.1.1 Why three NVA arms: the design concept (External · Internal · Management)
 
-A stateful inline NVA is inserted as a **"sandwich"**: to force the Azure fabric to route *through* the appliance instead of around it, traffic must **arrive on one interface and leave by another**. A single-NIC appliance cannot be reliably inserted inline, Azure routes by destination against a subnet's effective routes and does **not** honour a guest-OS next hop pointing at another address in the *same* subnet (the same fabric rule behind the Section 19 chain design). Two data-plane arms give that clean ingress/egress split; a third, isolated arm keeps the appliance manageable no matter what the data plane is doing.
+A North-South NVA is inserted as a **"sandwich"**: Internet-facing traffic arrives on an untrusted **External** arm (public IPs or a public load balancer) and leaves on a trusted **Internal** arm, so the dirty side and the inspected side never share a subnet. An East-West NVA does not strictly need two arms: Microsoft's load-balancer pattern works with a single data NIC behind an internal load balancer with HA ports, and in this design East-West traffic does in fact **enter and leave through the Internal arm** (the ILB VIP receives it, `RT-EW-Internal` delivers it, Section 7.5). The East-West External arm is kept for vendor two-arm templates and future use only (deviation D-5, Section 1.2.4). What Azure does **not** allow is chaining appliances inside one subnet: it routes by destination against the subnet's effective routes and ignores a guest-OS next hop pointing at another address in the *same* subnet (the rule behind the Section 19 chain design). A third, isolated arm keeps the appliance manageable no matter what the data plane is doing.
 
 | Arm | Subnet (NS / EW) | Trust side it faces | What it carries | Route table | NSG posture | Why it is its own arm |
 |---|---|---|---|---|---|---|
@@ -431,10 +411,15 @@ These work without SNAT because of a documented Standard Load Balancer property:
 | To-`<spoke-name>`, **one route per spoke, exact prefix** | `10.4.0.0/22`, `10.4.4.0/22`, `10.5.240.0/20`, `10.6.0.0/24`, … | Virtual Appliance | `10.0.5.100` (ILB-EW-Outbound) |
 | To-SharedServices | `10.0.32.0/19` | Virtual Appliance | `10.0.5.100` (ILB-EW-Outbound) |
 | To-Management | `10.0.64.0/19` | Virtual Appliance | `10.0.5.100` (ILB-EW-Outbound) |
+| To-NVA-Mgmt | `10.0.7.0/24` | Virtual Appliance | `10.0.5.100` (ILB-EW-Outbound) |
 
 **BGP Propagation**: Enabled (Required, disabling breaks the gateway)
 
 > **Exact spoke prefixes are mandatory**: gateway transit gives the GatewaySubnet a peering system route for **each spoke VNet's address space** (/22, /20, /24 …). Azure picks routes by longest-prefix-match across all sources, so a `To-Spokes 10.4.0.0/14` summary would **never fire**: on-prem→spoke traffic would go direct (uninspected), while the spoke's return UDR steers through the EW NVA, which drops the one-sided flow. An equal-prefix UDR ties with the peering route and wins (User > BGP > System), preserving inspection and symmetry. The AzIP-Ranger vending flow appends/removes the route as spokes are allocated/decommissioned; budget UDRs (400/table default, 1,000 with AVNM, Section 15.4).
+
+> **`To-NVA-Mgmt` keeps admin sessions symmetric**: `RT-NVA-Mgmt` (Section 7.7) returns on-prem-bound traffic through the EW NVA. Without a matching forward route here, an on-prem admin session to `10.0.7.x` arrives over the intra-VNet system route while its replies are steered into the EW NVA, a one-sided flow a stateful inspector drops. With the route, both legs cross `ILB-EW-Outbound` (the Section 6.7 invariant).
+
+> **Name platform subnets, never the hub**: routes on the GatewaySubnet must not cover the whole hub VNet prefix or the GatewaySubnet's own range. Microsoft documents that a hub-wide route there sends the gateways' intra-subnet control traffic to the firewall and can disrupt the gateway, and that a UDR overlapping the gateway subnet range can affect its data and control path ([hub virtual network workloads](https://learn.microsoft.com/en-us/azure/firewall/firewall-multi-hub-spoke#hub-virtual-network-workloads), [ExpressRoute gateway subnet](https://learn.microsoft.com/en-us/azure/expressroute/expressroute-about-virtual-network-gateways#gateway-subnet)). The reference layout satisfies this by construction: the gateway lives in the Connectivity `/19`, and the routes above name only the Shared and Management `/19`s plus the single management `/24`. In Auto mode AzIP-Ranger emits one exact route per platform subnet block instead.
 
 > **Critical**: This route table ensures on-premises traffic arriving via VPN/ExpressRoute is routed through the EW NVA for inspection before reaching spokes or platform services. A `0.0.0.0/0` route is **NOT permitted** on GatewaySubnet, only specific destination prefixes are allowed. BGP propagation **must** remain enabled.
 
@@ -451,6 +436,7 @@ These work without SNAT because of a documented Standard Load Balancer property:
 | To-OnPremises | `<on-prem-supernet>` | Virtual Appliance | `10.0.5.100` (ILB-EW-Outbound) |
 | To-Bastion-Direct | `10.0.1.0/26` | Virtual Network | - |
 | To-NVA-Internal-Direct, **one per NVA internal subnet** (EW + NS, incl. Section 19 chain segments) | `10.0.5.0/24`, `10.0.3.0/24`, (`10.0.9.0/24`, …) | Virtual Network | - |
+| To-AzureFirewall-Direct *(only when Azure Firewall is deployed, Section 20)* | `10.0.0.128/26` | Virtual Network | - |
 
 **BGP Propagation**: Disabled
 
@@ -459,6 +445,10 @@ These work without SNAT because of a documented Standard Load Balancer property:
 > **On-premises parameterisation**: Replace `<on-prem-supernet>` with your actual on-premises address space. The example value `192.168.0.0/16` is illustrative only. If on-prem spans multiple non-contiguous ranges (e.g., `10.100.0.0/16` + `172.16.0.0/12`), add **one UDR per prefix**, or advertise a supernet from on-prem that covers all of them. Hard-coding a placeholder risks missed destinations because BGP propagation is disabled on this route table.
 
 > **Critical Route**: `To-NVA-Internal-Direct` ensures SNAT return traffic from the NVA (`10.0.5.x`) bypasses the ILB and reaches the specific NVA instance directly. This prevents asymmetric routing in Active-Active scenarios where the ILB might hash return traffic to a different NVA.
+
+> **Why the exemptions exist**: a spoke route that covers a whole hub prefix also captures replies addressed to the inspectors themselves. Microsoft calls this out for Azure Firewall: flows the firewall SNATs are answered to a firewall instance address, and a hub-prefix route hands that reply to the firewall VIP instead, which is asymmetric and gets dropped ([hub virtual network workloads](https://learn.microsoft.com/en-us/azure/firewall/firewall-multi-hub-spoke#hub-virtual-network-workloads)). The `*-Direct` routes (Bastion, every NVA internal subnet and `AzureFirewallSubnet`) are more specific than the `/19` and keep those replies on the direct peering path.
+
+> **Validate on first deployment**: the `*-Direct` routes use next hop type *Virtual network* for prefixes that live in the peered hub. Confirm from a spoke NIC, with **Effective routes** and Network Watcher **Next hop**, that these destinations resolve to the peering path and not to an inspector VIP (Section 17 Phase 3).
 
 ### 7.2 RT-NS-External
 
@@ -492,7 +482,7 @@ These work without SNAT because of a documented Standard Load Balancer property:
 
 | Route Name | Address Prefix | Next Hop Type | Next Hop Address |
 |------------|----------------|---------------|------------------|
-| To-Spokes | `10.4.0.0/14` | Virtual Network | - |
+| To-`<spoke-name>`, one route per spoke, exact prefix | `10.4.0.0/22`, `10.4.4.0/22`, … | Virtual Network | - |
 | To-SharedServices | `10.0.32.0/19` | Virtual Network | - |
 | To-Internet | `0.0.0.0/0` | Virtual Appliance | `10.0.3.100` (ILB-NS-Outbound) |
 
@@ -542,7 +532,7 @@ These work without SNAT because of a documented Standard Load Balancer property:
 
 **BGP Propagation**: Disabled
 
-> **Note**: Routes mirror `RT-Platform-Workloads`: management-plane traffic (vendor licensing/updates → Internet via NS NVA, admin sessions from on-prem/jump hosts via EW NVA) is inspected like any platform flow. Intra-hub access from `Subnet-JumpServers` uses the direct system route (no SNAT, see Section 6.7). If the NVA vendor requires out-of-band management that must never depend on the data-plane NVAs, remove the `0.0.0.0/0` route and use a dedicated egress path instead, document the exception.
+> **Note**: Routes mirror `RT-Platform-Workloads`: management-plane traffic (vendor licensing/updates → Internet via NS NVA, admin sessions from on-prem/jump hosts via EW NVA) is inspected like any platform flow. On-prem admin sessions are symmetric because `RT-GatewaySubnet` carries the matching `To-NVA-Mgmt` route (Section 7.0). Intra-hub access from `Subnet-JumpServers` uses the direct system route (no SNAT, see Section 6.7). If the NVA vendor requires out-of-band management that must never depend on the data-plane NVAs, remove the `0.0.0.0/0` route and use a dedicated egress path instead, document the exception.
 
 ### 7.8 RT-Management (Applied to Management subnets)
 
@@ -860,166 +850,7 @@ For every `privatelink.*` zone in Section 11.5.1, on-prem DNS servers must have 
 
 ---
 
-## 12. Platform Subnet Hardening
-
-### 12.1 GatewaySubnet
-
-| Constraint | Requirement | Reference |
-|------------|-------------|-----------|
-| NSG | Not supported – cannot associate NSG | [ExpressRoute Gateway](https://learn.microsoft.com/en-us/azure/expressroute/expressroute-about-virtual-network-gateways#gateway-subnet) |
-| UDR with 0.0.0.0/0 | Not supported – blocks gateway creation | [VPN Gateway Settings](https://learn.microsoft.com/en-us/azure/vpn-gateway/vpn-gateway-about-vpn-gateway-settings#gateway-subnet) |
-| BGP Propagation | Must remain enabled – disabling breaks gateway | Same reference |
-| Minimum Size | /27 (recommended /26 for coexistence) | [ExpressRoute Gateway](https://learn.microsoft.com/en-us/azure/expressroute/expressroute-about-virtual-network-gateways#gateway-subnet-size) |
-
-### 12.2 RouteServerSubnet
-
-| Constraint | Requirement | Reference |
-|------------|-------------|-----------|
-| NSG | Not supported – cannot associate NSG | [Route Server FAQ](https://learn.microsoft.com/en-us/azure/route-server/route-server-faq#limitations) |
-| UDR | Not supported | Same reference |
-| Minimum Size | /26 | [Route Server Quickstart](https://learn.microsoft.com/en-us/azure/route-server/quickstart-create-route-server-cli) |
-| Naming | Must be named exactly `RouteServerSubnet` | Same reference |
-
-**Operational guardrails (apply if/when Route Server is deployed):**
-
-| Guardrail | Detail | Reference |
-|---|---|---|
-| NVA ASN | Must differ from **65515** (Route Server's fixed ASN) and avoid all Azure-reserved ASNs (private: 65515, 65517–65520; public: 8074, 8075, 12076) and IANA-reserved ASNs (23456, 64496–64511, 65535–65551). Only **16-bit ASNs** are supported. | [Route Server FAQ, Routing](https://learn.microsoft.com/en-us/azure/route-server/route-server-faq) |
-| Peer scale | Max **16 BGP peers** per Route Server; max **4,000 routes per peer**: exceeding the route limit tears down the BGP session. | [Route Server FAQ, Limitations](https://learn.microsoft.com/en-us/azure/route-server/route-server-faq#limitations) |
-| Dual sessions | Each NVA must establish **two identical BGP sessions** (same ASN, AS-path, route set) to both Route Server peer IPs, with **eBGP multi-hop enabled** (NVA and Route Server sit in different subnets). | [Troubleshoot Route Server](https://learn.microsoft.com/en-us/azure/route-server/troubleshoot-route-server) |
-| Control plane is not data plane | Route Server **never forwards data traffic**: it only exchanges routes. Do **not** attempt to steer the Route Server ↔ NVA BGP/TCP-179 control plane through the EW/NS NVA data path: the RouteServerSubnet accepts no UDR, and Route Server needs its public-IP management plane reachable. Peering rides intra-VNet system routes. | [Route Server FAQ](https://learn.microsoft.com/en-us/azure/route-server/route-server-faq#limitations), [Secure Route Server](https://learn.microsoft.com/en-us/azure/route-server/secure-route-server) |
-| Branch-to-branch | Route Server does **not** propagate routes between NVAs and VNet gateways by default, enable **branch-to-branch** explicitly if the NVAs must learn gateway routes (and note the 1,000-prefix advertisement cap toward ExpressRoute when enabled). | [Secure Route Server](https://learn.microsoft.com/en-us/azure/route-server/secure-route-server) |
-| Route propagation control | Tag NVA-advertised routes with the `no-advertise` community (**65535:65282**) where propagation must be contained; avoid advertising routes carrying the Azure-reserved community `65517:65517`. | Same reference |
-| DDoS | Enable Azure DDoS Protection on the Hub VNet, Route Server exposes public IPs for its management plane. | [Protect Route Server with DDoS](https://learn.microsoft.com/en-us/azure/route-server/tutorial-protect-route-server-ddos) |
-
-### 12.3 AzureFirewallSubnet
-
-| Constraint | Requirement |
-|------------|-------------|
-| NSG | Not supported |
-| UDR | Supported. Two sanctioned uses: **(a)** forced tunneling (requires AzureFirewallManagementSubnet), and **(b)** a mandatory `0.0.0.0/0 → Internet` override route whenever on-prem advertises a default route over BGP/ExpressRoute, without it the firewall's own Internet egress (and SNAT path) is hijacked toward on-prem. |
-| Minimum Size | /26 |
-
-> **UDR note**: per the [Azure Firewall known issues/limitations](https://learn.microsoft.com/en-us/azure/firewall/firewall-known-issues) and FAQ guidance, when a default route is learned from on-prem via BGP, you **must** attach a route table to AzureFirewallSubnet with `0.0.0.0/0` next-hop `Internet` to preserve direct egress. This design's `RT-GatewaySubnet` does not propagate a default route to the firewall subnet today (no Azure Firewall is deployed, NVAs are used), but the constraint matters if Azure Firewall is ever added alongside or instead of the NVAs.
-
-### 12.4 AzureBastionSubnet
-
-| Constraint | Requirement | Reference |
-|------------|-------------|-----------|
-| NSG | Required – must use exact rules per Section 9.1 | [Bastion NSG](https://learn.microsoft.com/en-us/azure/bastion/bastion-nsg) |
-| UDR | Not supported | Same reference |
-| Minimum Size | /26 | [Bastion Configuration](https://learn.microsoft.com/en-us/azure/bastion/configuration-settings) |
-| Naming | Must be named exactly `AzureBastionSubnet` | Same reference |
-
-### 12.5 DNS Resolver Subnets (Subnet-DNS-Inbound, Subnet-DNS-Outbound)
-
-| Constraint | Requirement | Reference |
-|------------|-------------|-----------|
-| Delegation | Must be delegated to `Microsoft.Network/dnsResolvers` | [DNS Private Resolver](https://learn.microsoft.com/en-us/azure/dns/dns-private-resolver-overview) |
-| NSG | Not required; conservative practice in this design is to omit. Current MS docs do not explicitly prohibit NSGs on DNS Resolver subnets; validate against live docs at deployment time. | Same reference |
-| Other Resources | No other resources can be deployed | Same reference |
-| Size | Minimum /28, Maximum /24 | Same reference |
-| IPv6 | Not supported | Same reference |
-| Separate Subnets | Inbound and Outbound endpoints require separate subnets | Same reference |
-| ExpressRoute FastPath | **Not compatible**: do not enable FastPath on the ER gateway if on-prem uses the inbound endpoint for resolution | Same reference |
-| Azure Lighthouse | Not compatible | Same reference |
-| VNet encryption | Not supported on the hosting VNet | Same reference |
-
-### 12.6 Default Outbound Access: Retirement & Private Subnets
-
-Azure is retiring **default outbound access** (the implicit, unowned SNAT IP a VM gets when no explicit egress method exists). Per [Default outbound access in Azure](https://learn.microsoft.com/en-us/azure/virtual-network/ip-services/default-outbound-access), **VNets created through an API version released after 31 March 2026 default to private subnets**: VMs in them get no implicit Internet egress at all.
-
-**Impact on this design, none functional, by construction:**
-
-| Subnet family | Explicit egress method already present |
-|---|---|
-| Spoke workloads | UDR `0.0.0.0/0 → ILB-NS-Outbound` (Section 7.1); NS NVA owns public IPs |
-| Platform/Shared Services/Management | UDR `0.0.0.0/0 → ILB-NS-Outbound` (Sections 7.6-7.8) |
-| NS NVA external NICs | Instance-level Public IPs (Section 6) |
-| Gateway/Bastion/Firewall subnets | Azure-managed egress; not affected |
-
-**Recommendations:**
-1. Set **`defaultOutboundAccess = false`** explicitly on every new subnet (Terraform `azurerm_subnet.default_outbound_access_enabled = false`) so behaviour is identical regardless of API version, and intent is auditable.
-2. Add an **Azure Policy** denying subnets with implicit outbound enabled, this turns a future platform behaviour change into a no-op.
-3. Treat any workload that "worked in dev but not in the landing zone" as a likely implicit-egress dependency, the fix is the UDR/NVA path, never re-enabling default outbound.
-
-### 12.7 Azure Policy Guardrail Catalog (CAF policy-driven governance)
-
-Every invariant in this document that a workload team could accidentally violate is enforced as **Azure Policy at the management-group scope** (Corp/Online inherit them, Section 1.2.2), complementing the Terraform plan gates in the fact-check report's Section L. Start from the [ALZ policy assignments](https://aka.ms/alz/policies) baseline, then layer these design-specific guardrails:
-
-| # | Guardrail (effect) | Enforces | Scope |
-|---|---|---|---|
-| G-1 | **Deny** VNet creation whose address space is outside the IPAM-reserved CIDR for that subscription | Section 2/Section 4.4, no rogue address space, no overlaps | Corp + Online |
-| G-2 | **Deny** subnets without an NSG (exempt: GatewaySubnet, RouteServerSubnet, AzureFirewall*, DNS-resolver delegated subnets) | Section 9, Sections 12.1-12.5 | All LZ MGs |
-| G-3 | **Deny/Modify** route tables on GatewaySubnet containing `0.0.0.0/0`, or with BGP propagation disabled | Section 7.0, Section 12.1 | Connectivity |
-| G-4 | **Deny** spoke route tables with BGP propagation **enabled**, and **DeployIfNotExists** the `RT-Spoke-Workloads` route set + association on every spoke subnet | Section 7.1, Section 8, Section 2.1 rule 2 | Corp + Online |
-| G-5 | **Deny** VNet peerings missing the Section 4.3 flag combination (spoke side: `useRemoteGateways=true`, `allowForwardedTraffic=true`); **Deny** spoke↔spoke peerings entirely | Section 4.3, Section 4.3.3 | Corp + Online |
-| G-6 | **Deny** subnets with `defaultOutboundAccess` enabled | Section 12.6 | All LZ MGs |
-| G-7 | **Deny** public IP addresses in **Corp** landing zones (Online exempted for AppGW/LB frontends) | Section 1.2.2 Corp definition | Corp |
-| G-8 | **Deny** DNS forwarding-ruleset rules named `.` (wildcard), and **Deny** Private DNS zone creation/links outside the Connectivity subscription | Section 3.2.1 wildcard caveat, Section 11.5 hub-only linkage | Tenant root / Connectivity |
-| G-9 | **DeployIfNotExists** DDoS Network Protection plan association on every VNet | Section 1.1 DDoS row | All MGs |
-| G-10 | **DeployIfNotExists** `privateEndpointNetworkPolicies = Enabled` on PE subnets | Section 11.4 | Corp + Online |
-| G-11 | **Audit** NSG rules denying `AzurePlatformDNS` / `AzurePlatformIMDS` / `AzurePlatformLKM` service tags (legitimate only with documented justification) | Section 9 platform-VIP hygiene | All LZ MGs |
-| G-12 | **Audit** any subnet delegated to `Microsoft.Network/dnsResolvers` carrying an NSG | Section 3.2/Section 12.5 conservative stance | Connectivity |
-
-> Pair G-1…G-12 with **AVNM security admin rules** for the small set of absolute denies that must hold *even if a workload team edits its own NSGs* (e.g., deny inbound from Internet on Corp spokes): security admin rules evaluate **before** NSGs and cannot be overridden downstream.
-
----
-
-## 13. Traffic Flow Diagrams
-
-### 13.1 Spoke-to-Internet (Outbound)
-
-```mermaid
-flowchart LR
-    VM["Spoke VM<br/>10.4.x.x"] -->|"UDR: 0.0.0.0/0<br/>→ 10.0.3.100"| ILB["ILB-NS-Outbound<br/>10.0.3.100"]
-    ILB --> NVA["NS NVA<br/>NAT + Inspect"]
-    NVA --> NET["Internet"]
-```
-
-### 13.2 Spoke-to-Spoke (East-West)
-
-```mermaid
-flowchart LR
-    A["Spoke A VM<br/>10.4.0.x"] -->|"UDR: 10.4.0.0/14<br/>→ 10.0.5.100"| ILB["ILB-EW-Outbound<br/>10.0.5.100"]
-    ILB --> NVA["EW NVA<br/>SNAT to 10.0.5.x"]
-    NVA -->|"VNet peering<br/>(system routes)"| B["Spoke B VM<br/>10.4.4.x"]
-    B -.->|"Return path: replies to 10.0.5.x<br/>UDR 10.0.5.0/24 → Virtual Network<br/>(bypasses ILB, direct to NVA)"| NVA
-```
-
-> **Key**: The `To-NVA-Internal-Direct` route in `RT-Spoke-Workloads` ensures return traffic goes directly to the originating NVA instance, preserving session state in Active-Active scenarios.
-
-### 13.3 On-Premises to Spoke
-
-```mermaid
-flowchart LR
-    OP["On-Premises<br/>192.168.x.x"] -->|"ExpressRoute / VPN"| GW["VPN/ER GW<br/>GatewaySubnet"]
-    GW -->|"RT-GatewaySubnet<br/>10.4.0.0/14 → 10.0.5.100"| ILB["ILB-EW-Outbound<br/>10.0.5.100"]
-    ILB -->|"HA Ports"| NVA["EW NVA<br/>Inspect + SNAT"]
-    NVA -->|"VNet peering<br/>(system routes)"| VM["Spoke VM<br/>10.4.x.x"]
-```
-
-> **Critical**: `RT-GatewaySubnet` (Section 7.0) must be associated with GatewaySubnet for this flow to work. Without it, on-premises traffic reaches spokes directly, bypassing NVA inspection, violating Zero Trust.
-
-### 13.4 Platform-to-Spoke
-
-```mermaid
-flowchart LR
-    DNS["DNS Resolver<br/>10.0.32.x"] -->|"UDR: 10.4.0.0/14<br/>→ 10.0.5.100"| RT["RT-Platform-Workloads"]
-    RT --> ILB["ILB-EW-Outbound<br/>10.0.5.100"]
-    ILB -->|"EW NVA inspection"| VM["Spoke VM<br/>10.4.x.x"]
-```
-
-### 13.5 DNS Resolution Flow
-
-```mermaid
-flowchart LR
-    VM["Spoke VM<br/>10.4.x.x"] -->|"DNS query"| IN["DNS Inbound<br/>10.0.32.4"]
-    IN --> AZ["Azure DNS"]
-    AZ --> PZ["Private DNS Zones"]
-    AZ -->|"If not Azure DNS"| OUT["DNS Outbound<br/>10.0.32.20"]
-    OUT --> EXT["On-Prem DNS<br/>or External"]
-```
+> **Sections 12 and 13** (platform subnet hardening, default outbound access, the Azure Policy guardrail catalog, and the traffic-flow diagrams) are in **[IP Plan: rationale & governance](azure-landing-zone-ip-plan-rationale.md)**.
 
 ---
 
@@ -1056,9 +887,9 @@ flowchart LR
 │   │   └── 10.0.96.0–10.0.255.255 (plan-reserved, NOT VNet-assigned, Section 3.0)
 │   ├── 10.1.0.0/16 + 10.2.0.0/15 (Platform growth, reserved, Section 2)
 │   └── 10.4.0.0/14 (Application Landing Zones)
-│       ├── 10.4.0.0/15 (Production, Medium /22 bottom-up, Large /20 top-down, Section 4.1.1)
-│       ├── 10.6.0.0/16 (Development, Small /24)
-│       └── 10.7.0.0/16 (Test/QA, Small /24)
+│       ├── 10.4.0.0/15 (Medium/Large pool: Medium /22 bottom-up, Large /20 top-down, Section 4.1.1)
+│       ├── 10.6.0.0/16 (Small pool, /24)
+│       └── 10.7.0.0/16 (Small overflow pool, /24)
 └── 10.8.0.0/13 (REGION 2, reserved, identical internal template, Section 2.1)
 ```
 
@@ -1084,17 +915,17 @@ flowchart LR
 | Actually subnetted today (sum of all defined subnets, Section 3) | 3,936 | 6.0% of the /16 / 16.0% of the VNet |
 | Plan-reserved, **not VNet-assigned** (`10.0.96.0`–`10.0.255.255`) | 40,960 | 62.5%, added to the VNet as future /19 prefixes (+ peering resync, Section 2.2) or used for separate platform VNets |
 
-> **Note**: the 24,576 figure is the VNet's declared address space; the waste CAF warns about (idle /16 VNet space) is zero by construction.
+> **Note**: the 24,576 figure is the VNet's declared address space. It avoids the idle `/16` CAF warns about, but about five sixths of the declared space is still unsubnetted: that is deviation D-3 (Section 1.2.4), accepted for stable anchors, with the option to declare each section tighter.
 
 ### 15.3 Application LZ Spoke Capacity (with Section 4.1.1 T-shirt mixing)
 
 | Resource | Capacity |
 |----------|----------|
-| Production, Medium `/22` spokes (pure) | 128 max |
-| Production, Large `/20` spokes (pure) | 32 max |
-| Production, mixed | each Large consumes 4 Medium slots (e.g., 8 Large + 96 Medium) |
-| Dev, Small `/24` spokes (`10.6.0.0/16`) | 256 max |
-| Test, Small `/24` spokes (`10.7.0.0/16`) | 256 max |
+| Medium `/22` spokes (pure) | 128 max |
+| Large `/20` spokes (pure) | 32 max |
+| Medium + Large mixed | each Large consumes 4 Medium slots (e.g., 8 Large + 96 Medium) |
+| Small `/24` spokes, first pool (`10.6.0.0/16`) | 256 max |
+| Small `/24` spokes, overflow pool (`10.7.0.0/16`) | 256 max |
 
 ### 15.4 Platform Scale Guardrails (CAF): address space is *not* the binding constraint
 
@@ -1108,6 +939,8 @@ Per the CAF [traditional-topology](https://learn.microsoft.com/en-us/azure/cloud
 | **UDRs per route table** | 400 default / **1,000 AVNM-managed** | per-spoke exact routes: 1 route per spoke in each hub-side steering table | At > 400 spokes the hub-side tables must be AVNM-managed ([UDR management](https://learn.microsoft.com/azure/virtual-network-manager/concept-user-defined-route), Microsoft names this exact hub-and-spoke-per-spoke-firewall-routes scenario); the ≈ 499-spoke ceiling stands only with AVNM. |
 
 > **Design rule derived**: the practical Region-1 ceiling is **≈ 499 spokes**, not 640. The Section 4 pools deliberately over-provision address space relative to this ceiling, that is correct CAF behaviour (address space is cheap to reserve, impossible to retrofit), not waste.
+
+> **Watch item, disable peering route propagation (preview)**: Azure is previewing a route-table setting that suppresses the system-generated peering routes on the associated subnets ([virtual network peering](https://learn.microsoft.com/en-us/azure/virtual-network/virtual-network-peering-overview)). Once generally available it could let hub-side tables use spoke summaries again instead of one exact route per spoke. It is **not** used in this design: re-evaluate the per-spoke route rule and this UDR budget when it reaches GA.
 
 > **Note**: Section 24 lists the per-tier NVA-subnet capacity guardrails for NVA group chains (Section 19), the 96 static-NIC ceiling, the 155 chained-group VIP-ladder ceiling, and the exact 251-address-per-/24 check.
 
@@ -1129,203 +962,7 @@ Per the CAF [traditional-topology](https://learn.microsoft.com/en-us/azure/cloud
 
 ---
 
-## 17. Implementation Checklist
-
-### Phase 0: CAF Governance Prerequisites
-- [ ] Confirm the Section 1.2.1 topology decision record still holds (regions ≤ 2, branches < 30, ER primary), re-run if any trigger fired
-- [ ] Validate `<on-prem-supernet>` and all individually advertised on-prem prefixes do **not** overlap `10.0.0.0/12` (Section 2.2); record VPN-NAT exceptions per overlapping legacy site
-- [ ] Deploy **Azure IPAM** and seed it with the Section 2 regional /13 template; wire the reservation API into subscription vending (Section 4.4)
-- [ ] Create the **Connectivity subscription** under the Connectivity MG; confirm Corp/Online MG hierarchy and ALZ baseline policy assignments are in place (Section 1.2.2)
-- [ ] Deploy the single **DDoS Network Protection plan** in the Connectivity subscription (Section 1.1)
-- [ ] Assign the Section 12.7 guardrail policies (G-1…G-12) at the appropriate MG scopes
-- [ ] Decide AVNM adoption: connectivity configuration for hub-and-spoke peering at scale, security-admin rules for absolute denies (Section 4.3 note, Section 12.7)
-- [ ] Create region-scoped resource groups for hub resources (Section 2.1 rule 4); enable Network Watcher + network insights in every in-scope region
-
-### Phase 1: Foundation
-- [ ] Lock down SKU choices per Section 1.1 and document any deviation
-- [ ] Confirm on-premises supernet(s) and replace `<on-prem-supernet>` placeholders in Sections 7.1 and 7.6
-- [ ] Create Hub VNet with **exactly three address prefixes**: `10.0.0.0/19`, `10.0.32.0/19`, `10.0.64.0/19` (Section 3.0; **not** the full `/16`, CAF), and associate the DDoS plan from Phase 0
-- [ ] Create all hub subnets per Section 3 (including DNS subnets with delegation `Microsoft.Network/dnsResolvers`), each with `defaultOutboundAccess = false` (Section 12.6)
-- [ ] Verify VNet encryption is **disabled** on the Hub VNet (DNS Private Resolver requirement)
-- [ ] Deploy VPN/ExpressRoute Gateway at the SKU chosen in Section 1.1, note the gateway will advertise **3 hub prefixes** to on-prem (Section 15.4)
-- [ ] **Verify** ExpressRoute FastPath is **disabled** if DNS Private Resolver is the on-prem → PE resolution path (Section 3.2.1)
-- [ ] Create `RT-GatewaySubnet` with spoke/platform routes (Section 7.0) and associate to GatewaySubnet
-- [ ] **Verify** RT-GatewaySubnet has BGP propagation **enabled** and does NOT contain a `0.0.0.0/0` route
-- [ ] Deploy Azure Bastion with NSG-Bastion (Section 9.1), confirm the protocol split: `Any` for `AllowBastionHostCommunication`, `AllowSshRdpOutbound`, `AllowBastionCommunication`, `AllowHttpOutbound`; `Tcp` for the remaining 4 (per the MS summary table; see Section 9.1 validation notes on the doc's internal conflict)
-- [ ] Deploy Azure Private DNS Resolver with inbound and outbound endpoints
-
-### Phase 2: Security Infrastructure
-- [ ] Deploy North-South NVAs (active-active) with 2 NICs each
-- [ ] Deploy East-West NVAs (active-active) with 2 NICs each
-- [ ] Configure NVA loopback interfaces with ILB VIPs (Section 6.4)
-- [ ] Configure East-West NVA SNAT for spoke traffic (Section 6.5)
-- [ ] **Configure NVA firewall rules for DNS Resolver egress** per Section 3.2.2 (UDP/TCP 53 from `10.0.32.16/28` via NS and/or EW NVAs)
-- [ ] Create all ILBs with HA Ports and Floating IP enabled
-- [ ] Configure health probes (TCP 443 or custom port)
-- [ ] Create Application Security Groups (ASGs)
-
-### Phase 3: Routing
-- [ ] Create all route tables per Section 7
-- [ ] **Verify** NVA egress routes use `Virtual Network` not ILB (RT-EW-External, RT-EW-Internal)
-- [ ] **Verify** the `To-NVA-Internal-Direct*` routes exist in RT-Spoke-Workloads (one per NVA internal subnet, incl. Section 19 chain segments)
-- [ ] **Verify** chain-segment route tables resolve hop-by-hop to the next element (incl. the Azure Firewall slot) per Section 19.5, `tests/run.js` automates this
-- [ ] **Verify** RT-EW-Internal has BGP propagation **enabled** (required for on-prem return path)
-- [ ] **Verify** RT-NS-External has BGP propagation **disabled**
-- [ ] Associate route tables to subnets
-- [ ] Verify BGP propagation settings per Section 8
-- [ ] Test routing with traceroute/packet capture
-
-### Phase 4: Network Security
-- [ ] Create all NSGs per Section 9
-- [ ] Verify AllowAzureLoadBalancer rules on all NVA subnets
-- [ ] Associate NSGs to subnets (DNS Resolver subnets, see Section 12.5 for current guidance)
-- [ ] Enable **VNet flow logs** (not NSG flow logs), **NSG flow logs are retired**: no *new* NSG flow logs can be created after 30 Jun 2025, and the feature retires 30 Sep 2027 ([retirement notice](https://azure.microsoft.com/updates/v2/Azure-NSG-flow-logs-Retirement)). Enable [VNet flow logs](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-overview) at the **Hub and every spoke VNet** (one resource per VNet, no per-NSG/per-NIC duplication across the many subnets and NSGs in this design), and turn on **Traffic Analytics**. VNet flow logs additionally record **AVNM security-admin-rule** allow/deny (this design uses them, Section 12.7), plus gateway traffic and VNet-encryption status. Note `Subnet-DNS-Inbound/Outbound` (DNS Private Resolver) are **not** supported by flow logs, capture resolver-egress diagnostics on the NVA instead (Section 3.2.2). If migrating an existing estate, **disable NSG flow logs before enabling VNet flow logs** on the same workloads to avoid duplicate capture and cost.
-- [ ] Configure ASG membership for VMs
-
-### Phase 5: Spoke Deployment
-- [ ] Reserve the spoke CIDR via the **IPAM API in the vending pipeline** at the requested T-shirt size (Section 4.1.1, Section 4.4), never hand-pick addresses
-- [ ] Create spoke VNet from the matching template (Section 4.2 Medium/Large, Section 4.2.1 Small) as a **single-prefix** VNet (Section 15.4), with the DDoS plan associated and `defaultOutboundAccess = false` on every subnet
-- [ ] Peer spoke to hub, **explicitly set all flags per Section 4.3** (or let the AVNM hub-and-spoke connectivity configuration create it):
-  - [ ] Spoke side: `UseRemoteGateways = true`, `AllowForwardedTraffic = true`, `AllowVirtualNetworkAccess = true`
-  - [ ] Hub side: `AllowGatewayTransit = true`, `AllowForwardedTraffic = true`, `AllowVirtualNetworkAccess = true`
-  - [ ] Confirm spoke does **not** also host its own VPN/ER gateway (mutually exclusive with `UseRemoteGateways = true`)
-- [ ] Apply RT-Spoke-Workloads to all spoke subnets, verify it carries the hub's exact /19 prefixes, To-Bastion-Direct, and one To-NVA-Internal-Direct per NVA internal subnet (Section 7.1)
-- [ ] **Vending step**: add the new spoke's exact-prefix route to every hub-side steering table (RT-GatewaySubnet, RT-Platform-Workloads, RT-Management, RT-NVA-Mgmt, RT-NS-External, RT-AzureFirewallSubnet where present), and remove it on decommission; at scale manage these via AVNM UDR configurations (Section 15.4)
-- [ ] Apply appropriate NSGs to spoke subnets
-- [ ] Configure Private Endpoints per Section 11
-- [ ] **Set** `privateEndpointNetworkPolicies = Enabled` on PE subnets (or `NetworkSecurityGroupEnabled` if only NSG enforcement is needed)
-- [ ] Online spokes only: deploy the application's **AppGW/WAF inside the spoke** (Section 1.2.2, Section 5 inbound note), never in the hub
-
-### Phase 6: DNS & Private Endpoint Resolution
-- [ ] Create every Private DNS zone listed in Section 11.5.1 for the services in scope
-- [ ] **Link every `privatelink.*` zone to the Hub VNet**: without this, PEs silently resolve to public IPs
-- [ ] Configure spoke VNets to use `10.0.32.4` as their DNS server (custom DNS at VNet level)
-- [ ] Configure DNS forwarding ruleset on the outbound endpoint for on-prem domains, and **link the ruleset to the Hub VNet** (spoke links are ignored because spokes use custom DNS, see Section 18.9)
-- [ ] If a wildcard `.` forwarding rule exists in the ruleset, confirm the resolver and the ExpressRoute gateway are not constrained by the wildcard caveat in Section 3.2.1
-- [ ] Configure on-prem DNS conditional forwarders → `10.0.32.4` for every `privatelink.*` zone in use (Section 11.5.3)
-- [ ] Validate resolution from a spoke VM: `nslookup <pe-fqdn>` must return the **private** IP, not the public IP
-- [ ] Validate resolution from on-prem: `nslookup <pe-fqdn>` from on-prem must also return the private IP
-
-### Phase 7: Validation
-- [ ] Test Internet outbound from spoke
-- [ ] Test spoke-to-spoke communication (verify SNAT return path)
-- [ ] Test spoke-to-on-premises communication (every documented on-prem prefix)
-- [ ] Test on-premises-to-spoke communication (verify the EW NVA inspects, return path works)
-- [ ] Test platform-to-spoke communication
-- [ ] Verify NVA inspection logs
-- [ ] Verify symmetric routing (same NVA for request/response)
-- [ ] Test ILB health probe functionality
-- [ ] Validate DNS resolution for Private Endpoints (from spoke, hub, and on-prem)
-- [ ] Verify SNAT is working for East-West traffic
-- [ ] **Verify** no routing loops on NVA subnets
-- [ ] Test DNS resolution from spokes to Azure Private DNS Zones
-- [ ] Test DNS forwarding to on-premises DNS servers
-
----
-
-## 18. Troubleshooting Guide
-
-### 18.1 ILB Health Probe Failures
-
-**Symptom**: NVAs marked unhealthy, traffic not flowing
-
-**Checklist**:
-1. Verify `AllowAzureLoadBalancer` NSG rule exists (source: `AzureLoadBalancer` service tag)
-2. Verify NVA is listening on probe port
-3. Check NVA firewall allows probe traffic
-4. Verify probe port matches ILB configuration
-
-### 18.2 Asymmetric Routing / SNAT Return Failures
-
-**Symptom**: Connections timeout, stateful inspection fails, ~50% packet loss in Active-Active
-
-**Checklist**:
-1. Verify HA Ports enabled on all ILBs
-2. Verify `To-NVA-Internal-Direct` route (`10.0.5.0/24` → `Virtual Network`) exists in RT-Spoke-Workloads
-3. Confirm SNAT is configured on East-West NVA for spoke-to-spoke traffic
-4. Verify NVA SNATs to its internal interface IP (`10.0.5.x`)
-5. Check BGP propagation is disabled where required
-6. Verify NVA session tables
-
-### 18.3 NVA Routing Loop (Sandwich Loop)
-
-**Symptom**: Traffic loops indefinitely between NVA interfaces, TTL expires, no connectivity
-
-**Checklist**:
-1. Verify RT-EW-External has `To-Spokes` → `Virtual Network` (NOT to ILB)
-2. Verify RT-EW-Internal has `To-Spokes` → `Virtual Network` (NOT to ILB)
-3. NVA egress must use VNet peering (system routes), not route back to its own ILB
-4. Use `traceroute` from NVA to spoke to confirm path
-
-### 18.4 Spoke Cannot Reach Internet
-
-**Checklist**:
-1. Verify RT-Spoke-Workloads has `0.0.0.0/0` → `10.0.3.100`
-2. Verify NSG allows outbound traffic
-3. Verify NS NVA is healthy
-4. Check NVA NAT configuration
-
-### 18.5 Platform Cannot Reach Spokes
-
-**Checklist**:
-1. Verify RT-Platform-Workloads is applied to platform subnets
-2. Verify route `10.4.0.0/14` → `10.0.5.100` exists
-3. Verify EW NVA allows platform-to-spoke traffic
-4. Check NSG-EW-Internal allows platform source IPs
-
-### 18.6 NVA Dropping Packets with Floating IP
-
-**Symptom**: Traffic reaches NVA but is dropped
-
-**Checklist**:
-1. Verify loopback interface configured with ILB VIP addresses
-2. Verify NVA OS is listening on the VIP (not just NIC IP)
-3. Check NVA routing table includes VIP as local address
-4. Verify NVA firewall policy allows traffic to VIP destinations
-
-### 18.7 Azure Bastion Deployment Fails
-
-**Symptom**: Bastion deployment or connectivity fails
-
-**Checklist**:
-1. Verify NSG-Bastion has all required rules (Section 9.1)
-2. Verify subnet name is exactly `AzureBastionSubnet`
-3. Verify subnet size is at least /26
-4. Check no UDR is associated with AzureBastionSubnet
-5. Verify all outbound rules allow required destinations
-
-### 18.8 DNS Private Resolver Deployment Fails
-
-**Symptom**: Cannot create inbound or outbound endpoints
-
-**Checklist**:
-1. Verify subnets are delegated to `Microsoft.Network/dnsResolvers`
-2. Confirm DNS Resolver subnets have **no NSG attached** (this design omits them by choice); if one was attached experimentally, remove it and retry before debugging further
-3. Verify no other resources exist in the delegated subnets
-4. Verify subnet size is at least /28
-5. Verify subnets are not IPv6-enabled
-6. Verify inbound and outbound endpoints use separate subnets
-7. Verify the VNet does not have encryption enabled
-
-### 18.9 DNS Resolution Not Working from Spokes
-
-**Symptom**: VMs cannot resolve Azure Private DNS Zone records
-
-**Checklist**:
-1. Verify spoke VNet DNS servers point to DNS Resolver inbound endpoint IP (`10.0.32.4`)
-2. Verify Private DNS Zones are linked to Hub VNet
-3. Verify the DNS forwarding ruleset is linked to the **Hub VNet** (the VNet hosting the resolver). Linking it to spoke VNets has **no effect** here: per the resolver's documented query process, a VNet configured with **custom DNS servers** (as all spokes are, pointing at `10.0.32.4`) does **not** consult its own ruleset links, the query is processed by the ruleset linked to the resolver's VNet.
-4. Check NVA allows DNS traffic (UDP/TCP 53) from spokes to DNS subnets
-5. DNS Resolver subnets use RT-Platform-Workloads for routing
-
-### 18.10 Private Endpoint NSG Rules Not Working
-
-**Symptom**: NSG rules on Private Endpoint subnet are ignored
-
-**Checklist**:
-1. Verify `privateEndpointNetworkPolicies` is set to **Enabled** on the subnet
-2. If set to **Disabled**, NSG rules will not be enforced on Private Endpoint traffic
-3. Update subnet properties and re-test
+> **Sections 17 and 18** (implementation checklist and troubleshooting guide) are in **[IP Plan: runbook](azure-landing-zone-ip-plan-runbook.md)**.
 
 ---
 
@@ -1341,7 +978,7 @@ Each inspection tier (North-South, East-West, or the single combined tier) holds
 | Workload routing | **Every workload/gateway UDR references only the entry group's hop.** Later hops are reached exclusively through the per-segment subnet route tables below. |
 | Entry hop | Group 1 keeps the anchor: `ILB-NS-Outbound = <NS-internal>.100`, `ILB-EW-Outbound = <EW-internal>.100`, `ILB-FW-Outbound` for the single tier. |
 | Segment subnets | **Each chained group i ≥ 2 owns a dedicated /24 internal subnet** (`Subnet-<tier>-Internal-i`, allocated from `10.0.9.0/24` upward, Section 3.1) with its VIP at that subnet's `.100` (`lbi-<tier>-<group>` per CAF). A chained East-West/single tier adds **one** `Subnet-EW-Forward`/`Subnet-FW-Forward` hosting group 1's forward NICs. Standalone groups stay in group 1's subnet on the VIP ladder (`.101+`). |
-| Forwarding contract | **Segment i → i+1 steering is a per-subnet UDR**, not appliance configuration: NS segments carry `0.0.0.0/0 → <next hop>`; EW/single segments carry the lateral prefix set (one exact route per spoke + Shared /19 + Management /19 + Hub-PE /24 + on-prem) → `<next hop>` (Section 19.5). The **last** group egresses normally (NS: external NICs → Internet; EW: Virtual Network to destination, BGP on for on-prem). **Why**: Azure forwards on the destination IP against the subnet's effective routes, a guest-OS next hop pointing at a VIP in the *same* subnet is **not honored** ([route selection](https://learn.microsoft.com/azure/virtual-network/virtual-networks-udr-overview#how-azure-selects-routes-for-traffic-routing)), and Microsoft's UDR guidance requires an NVA to sit in a **different subnet** than the resources routed through it. |
+| Forwarding contract | **Segment i → i+1 steering is a per-subnet UDR**, not appliance configuration: NS segments carry `0.0.0.0/0 → <next hop>`; EW/single segments carry the lateral prefix set (one exact route per spoke + Shared /19 + Management /19 + Hub-PE /24 + NVA-Mgmt /24 + on-prem) → `<next hop>` (Section 19.5). The **last** group egresses normally (NS: external NICs → Internet; EW: Virtual Network to destination, BGP on for on-prem). **Why**: Azure forwards on the destination IP against the subnet's effective routes, a guest-OS next hop pointing at a VIP in the *same* subnet is **not honored** ([route selection](https://learn.microsoft.com/azure/virtual-network/virtual-networks-udr-overview#how-azure-selects-routes-for-traffic-routing)), and Microsoft's UDR guidance requires an NVA to sit in a **different subnet** than the resources routed through it. |
 | Symmetry | **Every group SNATs to the NIC it forwards from.** Each chain segment then satisfies the Section 6.7 invariant independently (both directions of each segment traverse the same ILB/instance), so returns retrace the chain hop-by-hop; spoke route tables carry one `To-NVA-Internal-Direct` route per NVA internal subnet (Section 7.1). A group that does not SNAT breaks its segment's state table, hard requirement, identical in spirit to Section 6.5. |
 
 ### 19.2 Address law per segment subnet 
@@ -1391,7 +1028,7 @@ For a tier with chained elements `E1 … En` (NVA groups and, optionally, one Az
 | `Subnet-NS-Internal-i` (mid segments) | `RT-NS-Internal-i` | `0.0.0.0/0 → hop(E[i+1])` | Disabled |
 | `Subnet-NS-Internal-n` (last) | `RT-NS-Internal-n` | *(empty, egress via external NICs)* | Disabled |
 | `Subnet-EW-Internal` (E1 client side, East-West) | `RT-EW-Internal` | anchor: `To-Spokes (VN)`, `To-Hub (VN)` | Enabled |
-| `Subnet-EW-Forward` (E1 forward side) | `RT-EW-Forward` | lateral set → `hop(E2)`: one exact route per spoke + Shared `/19` + Management `/19` + Hub-PE `/24` + on-prem | Disabled |
+| `Subnet-EW-Forward` (E1 forward side) | `RT-EW-Forward` | lateral set → `hop(E2)`: one exact route per spoke + Shared `/19` + Management `/19` + Hub-PE `/24` + NVA-Mgmt `/24` + on-prem | Disabled |
 | `Subnet-EW-Internal-i` (mid segments) | `RT-EW-Internal-i` | lateral set → `hop(E[i+1])` | Disabled |
 | `Subnet-EW-Internal-n` (last) | `RT-EW-Internal-n` | `To-Spokes (VN)`, `To-Hub (VN)`, delivers via peering | Enabled |
 | `AzureFirewallSubnet` (firewall slot, non-last) | `RT-AzureFirewallSubnet` | NS chain: `0.0.0.0/0 → hop(next)`; EW/single chain: lateral set (+ `0.0.0.0/0` on the single tier) → `hop(next)` | Disabled |
@@ -1414,6 +1051,8 @@ Design rationale: only group 1 both **forwards** spoke-destined traffic (to E2) 
 **Chain position**: the firewall may occupy **any slot** in the tier's group chain (1 = entry … N+1 = last). Workload route tables always target chain slot 1, whichever element owns it. Every hand-off is a fabric-routed per-subnet UDR: mid-chain, `RT-AzureFirewallSubnet` forwards to the next element's hop, and the **preceding group's segment route table** (Section 19.5) steers to the firewall's private IP (never appliance OS next hops, which Azure does not honor across a shared subnet). Last slot: **no** `RT-AzureFirewallSubnet`, the firewall egresses natively (Internet: SNAT to its public IP; East-West: VNet system/peering routes), and the preceding segment's RT targets the firewall IP.
 
 Rules carried over: only **one** `AzureFirewallSubnet` per VNet; `AzureFirewallManagementSubnet` keeps Azure-managed routing (no UDR); `RT-AzureFirewallSubnet` runs with BGP propagation **disabled**; the NVA tier's internal NSG gains `AllowFromAzureFirewall` (source = the /26).
+
+**Spoke-side direct return**: whenever Azure Firewall is deployed, alone or chained, `RT-Spoke-Workloads` gains `To-AzureFirewall-Direct <AzureFirewallSubnet> → Virtual Network` (Section 7.1). The spoke's hub-prefix routes point at the firewall VIP; without the exemption, replies to flows the firewall SNATs (DNAT publishing, application rules, always-SNAT east-west) are sent to the VIP instead of the instance that owns the session, the asymmetric-routing mistake Microsoft documents for whole-hub-prefix spoke routes ([hub virtual network workloads](https://learn.microsoft.com/en-us/azure/firewall/firewall-multi-hub-spoke#hub-virtual-network-workloads)).
 
 ---
 
@@ -1453,7 +1092,7 @@ Spokes are a list of `{ name, environment, size }`, environments are **labels, n
 Platform objects keep their standard identifiers (`RT-GatewaySubnet`, `NSG-Bastion`, `ILB-NS-Outbound`, Azure-mandated subnet names).
 
 ### 22.3 Configuration file
-All selectable values live in `web/config.js` (`AZIP_CONFIG`): Azure regions, environments, spoke sizes (with prefix), allowed VM counts per NVA group (default 1–3; more ⇒ VMSS). Editing the file updates dropdowns, naming and sizing, no code change.
+All selectable values live in `js/config.js` (`AZIP_CONFIG`): Azure regions, environments, spoke sizes (with prefix), allowed VM counts per NVA group (default 1–3; more ⇒ VMSS). Editing the file updates dropdowns, naming and sizing, no code change.
 
 ---
 
@@ -1521,4 +1160,11 @@ All selectable values live in `web/config.js` (`AZIP_CONFIG`): Azure regions, en
 | **CAF resource naming** | https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/resource-naming |
 | **CAF resource abbreviations** | https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/resource-abbreviations |
 | **Azure subscription & service limits** | https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/azure-subscription-service-limits |
+| **Azure Firewall hub-and-spoke routing (hub workloads, hub-prefix UDR pitfalls)** | https://learn.microsoft.com/en-us/azure/firewall/firewall-multi-hub-spoke |
+| **Virtual Network FAQ (usable address ranges, RFC 6598)** | https://learn.microsoft.com/en-us/azure/virtual-network/virtual-networks-faq |
+| **Azure Virtual Network Manager IPAM** | https://learn.microsoft.com/en-us/azure/virtual-network-manager/concept-ip-address-management |
+| **Prevent overlapping address space with Azure Policy + IPAM** | https://learn.microsoft.com/en-us/azure/virtual-network-manager/prevent-overlapping-ip-address-space-policy-ipam |
+| **CAF, management groups (Corp / Online / Sandbox / Decommissioned / Local)** | https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/landing-zone/design-area/resource-org-management-groups |
+| **CAF, landing zone sandbox environments** | https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/considerations/sandbox-environments |
+| **Virtual network peering (incl. disable peering route propagation, preview)** | https://learn.microsoft.com/en-us/azure/virtual-network/virtual-network-peering-overview |
 

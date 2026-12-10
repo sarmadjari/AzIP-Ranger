@@ -18,7 +18,7 @@
 * **Flexible Architectures**: Choose from dual-tier NVA (North-South & East-West), single-tier NVA, Azure Firewall-only, or direct routing. You can also chain Azure Firewall right into your NVA setup.
 * **Auto-Assigned IPs**: The engine handles all the tricky VIP layouts (`.100`, `.101`, etc.) and static NIC assignments (`.4` to `.99`) for HA clusters and VMSS.
 * **Spoke Sizing**: Use standard `S` (`/24`), `M` (`/22`), or `L` (`/20`) sizes, or switch to "Auto Right-Size" mode to pack spokes as tightly as possible.
-* **CAF Naming**: Generates consistent resource names using official prefixes like `vnet-`, `snet-`, `nsg-`, `rt-`, `nva-`, and `vmss-`.
+* **CAF-style Naming**: Spoke VNets, subnets, NSGs, route tables and chain load balancers use CAF abbreviations (`vnet-`, `snet-`, `nsg-`, `rt-`, `lbi-`, `vmss-`). Hub objects keep descriptive identifiers (`RT-GatewaySubnet`, `NSG-Bastion`, `ILB-NS-Outbound`) and Azure-mandated subnet names.
 * **Visual Topology**: See your design live with an interactive SVG diagram that shows traffic flow, routing paths, and spoke details.
 * **Export Options**: Save your work as JSON, download a Markdown report, or grab CSVs for subnets, route tables, and NSG rules.
 
@@ -39,10 +39,19 @@ AzIP-Ranger/
 │   ├── export.js     # Markdown / CSV / JSON serializers
 │   ├── cidr.js       # IPv4 CIDR math and subnet arithmetic
 │   └── config.js     # Default regions, environments, and dropdown values
+├── tests/
+│   ├── run.js        # Engine tests + effective-route (LPM) simulator: `node tests/run.js`
+│   └── fixtures/     # Pinned design files the tests replay
+├── tools/
+│   ├── generate.js       # Headless export from a saved design (.json → .md / .csv)
+│   └── sync-version.js   # Pins the ?v= cache-busting tags in index.html to js/version.js
+├── .github/workflows/tests.yml   # CI: runs the tests and the version-sync check
 └── docs/
     ├── why-azip-ranger.md                         # Plain-language value companion (start here)
-    ├── azure-landing-zone-ip-plan.md              # Core architecture reference (v5.2)
-    ├── azure-landing-zone-network-design-guide.md # Design principles & golden rules (v1.2)
+    ├── azure-landing-zone-ip-plan.md              # IP Plan, reference: addresses, routes, NSGs, limits (v5.3)
+    ├── azure-landing-zone-ip-plan-rationale.md    # IP Plan, rationale: CAF/ALZ alignment, deviations, guardrails, flows
+    ├── azure-landing-zone-ip-plan-runbook.md      # IP Plan, runbook: implementation checklist & troubleshooting
+    ├── azure-landing-zone-network-design-guide.md # Design principles & golden rules (v1.3)
     └── highly-available-nvas.md                   # HA NVA patterns & symmetry deep-dive (v1.0)
 ```
 
@@ -51,12 +60,21 @@ AzIP-Ranger/
 ### Running Locally
 Since AzIP-Ranger is completely serverless and static, simply open `index.html` in any web browser to run the application.
 
+### Tests
+No dependencies, plain Node:
+
+```bash
+node tests/run.js
+```
+
+The suite replays the generated route tables through a longest-prefix-match simulator and checks that every documented flow is inspected and symmetric (forward and return leg through the same hop). Report exports are blocked while a design has errors.
+
 
 
 ## 📖 Architecture Documentation
 For details on the specifications and constraints driving the engine:
 * [Why AzIP-Ranger](docs/why-azip-ranger.md), what the project is good at and what it helps with (start here)
-* [Azure Landing Zone IP Plan](docs/azure-landing-zone-ip-plan.md), Reference architecture (NVA arm concept in Section 6.1.1)
+* [Azure Landing Zone IP Plan](docs/azure-landing-zone-ip-plan.md), Reference architecture (NVA arm concept in Section 6.1.1). One specification in three files with shared section numbers: [reference](docs/azure-landing-zone-ip-plan.md), [rationale & governance](docs/azure-landing-zone-ip-plan-rationale.md) (CAF/ALZ alignment, deviation register), [runbook](docs/azure-landing-zone-ip-plan-runbook.md) (checklist, troubleshooting).
 * [Network Design Guide](docs/azure-landing-zone-network-design-guide.md), Landing zone connectivity guidelines and golden rules.
 * [Highly Available NVAs](docs/highly-available-nvas.md), HA NVA patterns, traffic symmetry, and when to use Azure Firewall.
 

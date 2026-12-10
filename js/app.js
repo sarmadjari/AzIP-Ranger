@@ -38,6 +38,10 @@
         `If this badge looks stale, your browser is serving a cached build — hard-refresh (Ctrl/Cmd+Shift+R).`;
     }
     document.querySelectorAll("[data-repo-link]").forEach(a => a.setAttribute("href", V.repoUrl));
+    // static labels that quote a doc version (e.g. "v5.3 Reference") are templates filled from version.js
+    document.querySelectorAll("[data-ver-tpl]").forEach(el => {
+      el.textContent = el.dataset.verTpl.replace(/\{(\w+)\}/g, (m, k) => V[k] || m);
+    });
   }
 
   /* ───────────────────────── helpers ────────────────────────── */
@@ -58,6 +62,7 @@
     "1":   ["Azure Landing Zone design principles", MS + "azure/cloud-adoption-framework/ready/landing-zone/design-principles"],
     "2":   ["CAF: plan for IP addressing", MS + "azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing"],
     "3":   ["CAF: traditional hub-and-spoke topology", MS + "azure/cloud-adoption-framework/ready/azure-best-practices/traditional-azure-networking-topology"],
+    "3.0": ["CAF: plan for IP addressing, don't create large VNets", MS + "azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing"],
     "3.2": ["Azure DNS Private Resolver, requirements & constraints", MS + "azure/dns/dns-private-resolver-overview"],
     "4":   ["CAF: plan for IP addressing, spoke sizing", MS + "azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing"],
     "4.3": ["VNet peering, gateway transit & forwarded traffic", MS + "azure/virtual-network/virtual-network-peering-overview"],
@@ -77,12 +82,12 @@
     "15":  ["Azure networking limits", MS + "azure/azure-resource-manager/management/azure-subscription-service-limits"],
     "16":  ["CAF: plan for IP addressing", MS + "azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing"],
     "17":  ["ALZ implementation guidance", MS + "azure/cloud-adoption-framework/ready/landing-zone/"],
-    "20":  ["Azure route selection (LPM) & UDR rules", MS + "azure/virtual-network/virtual-networks-udr-overview#how-azure-selects-routes-for-traffic-routing"],
-    "20.3":["HA NVA patterns / Gateway Load Balancer", MS + "azure/architecture/networking/guide/network-virtual-appliance-high-availability"],
-    "21":  ["Azure Firewall SNAT private ranges", MS + "azure/firewall/snat-private-range"],
-    "23":  ["CAF resource abbreviations", MS + "azure/cloud-adoption-framework/ready/azure-best-practices/resource-abbreviations"],
-    "24":  ["CAF traditional networking topology", MS + "azure/cloud-adoption-framework/ready/azure-best-practices/traditional-azure-networking-topology"],
-    "25":  ["Azure subscription & service limits", MS + "azure/azure-resource-manager/management/azure-subscription-service-limits"],
+    "19":  ["Azure route selection (LPM) & UDR rules", MS + "azure/virtual-network/virtual-networks-udr-overview#how-azure-selects-routes-for-traffic-routing"],
+    "19.3":["HA NVA patterns / Gateway Load Balancer", MS + "azure/architecture/networking/guide/network-virtual-appliance-high-availability"],
+    "20":  ["Azure Firewall in hub-and-spoke routing (hub-prefix UDR pitfalls)", MS + "azure/firewall/firewall-multi-hub-spoke"],
+    "21":  ["Virtual Machine Scale Sets, Flexible orchestration", MS + "azure/virtual-machine-scale-sets/virtual-machine-scale-sets-orchestration-modes"],
+    "22":  ["CAF resource abbreviations", MS + "azure/cloud-adoption-framework/ready/azure-best-practices/resource-abbreviations"],
+    "24":  ["Azure subscription & service limits", MS + "azure/azure-resource-manager/management/azure-subscription-service-limits"],
   };
   function refFor(num) {
     let k = num;
@@ -339,9 +344,9 @@
       const gslug = (g.name || (gi === 0 ? k : k + (gi + 1))).toLowerCase().replace(/[^a-z0-9]+/g, "") || k;
       const pillTxt = g.standalone ? "solo" : gi === entryIdx ? "entry" : "#" + (gi + 1);
       const pillCls = g.standalone ? "info" : gi === entryIdx ? "ok" : "neutral";
-      const pillTip = g.standalone ? "Standalone, reached directly (e.g., explicit proxy), not in the chain (VIP .10" + gi + ")"
-        : gi === entryIdx ? "Entry point, route tables send traffic here (VIP .10" + gi + ")"
-        : "Chain hop (VIP .10" + gi + ")";
+      const pillTip = g.standalone ? "Standalone, reached directly (e.g., explicit proxy), not in the chain. VIP from the ladder (.101+) in the entry group's subnet"
+        : gi === entryIdx ? "Entry point, route tables send traffic here (VIP .100 of the tier's internal subnet)"
+        : "Chain hop, gets its own /24 internal subnet with VIP .100; the previous hop's route table forwards to it";
       row.innerHTML =
         `<div class="tier-head">
            <span class="pill ${pillCls}" title="${pillTip}">${pillTxt}</span>
@@ -423,16 +428,35 @@
     const input = $("#az-cidr");
     if (p.ok) {
       input.classList.remove("invalid");
+      input.removeAttribute("aria-invalid");
       const rfc = C.isRfc1918(p.base, p.prefix);
+      const shared = !rfc && C.isRfc6598(p.base, p.prefix);
       hint.className = "hint";
-      hint.innerHTML = `<b>${fmt(p.size)}</b> addresses · ${rfc ? "RFC 1918 ✓" : "⚠ not RFC 1918"}${p.exact ? "" : ` · normalized to <code>${p.normalized}</code>`}`;
+      hint.innerHTML = `<b>${fmt(p.size)}</b> addresses · ${rfc ? "RFC 1918 ✓" : shared ? "RFC 6598 shared space (private in Azure)" : "⚠ not RFC 1918"}${p.exact ? "" : ` · normalized to <code>${p.normalized}</code>`}`;
     } else {
       input.classList.add("invalid");
+      input.setAttribute("aria-invalid", "true");
       hint.className = "hint err";
       hint.textContent = p.error;
     }
     $("#region2-cidr").textContent = plan && plan.region2 ? plan.region2.cidr : "-";
-    $("#row-headroom").style.display = state.azure.mode === "auto" ? "" : "none";
+    /* effective layout mode: the engine falls back to Auto when the supernet
+       cannot hold the reference /13 template. Show what is really in effect
+       (and its headroom toggle) instead of only the radio the user picked. */
+    const effMode = (plan && plan.mode) || state.azure.mode;
+    const forcedAuto = state.azure.mode === "reference" && effMode === "auto";
+    $("#row-headroom").style.display = effMode === "auto" ? "" : "none";
+    $$('input[name="az-mode"]').forEach(r => {
+      const opt = r.closest(".seg-opt");
+      if (!opt) return;
+      opt.classList.toggle("unavailable", forcedAuto && r.value === "reference");
+      opt.classList.toggle("effective", forcedAuto && r.value === "auto");
+    });
+    const modeHint = $("#mode-hint");
+    modeHint.className = forcedAuto ? "hint warn" : "hint";
+    modeHint.textContent = forcedAuto
+      ? "Reference needs a /13 or larger supernet. Auto right-size is in effect for this supernet."
+      : "Reference = the documented /13-per-region template. Auto = packs only what you enable into the smallest aligned blocks.";
     // chained Azure Firewall (dual: pick the tier · single: no tier choice)
     const chained = (arch === "dual" || arch === "single") && state.security.azfwAdd;
     $("#azfw-add-block").hidden = !(arch === "dual" || arch === "single");
@@ -929,7 +953,28 @@
       $("#peering").innerHTML = placeholder; $("#dns-pe").innerHTML = "";
       $("#pool-meters").innerHTML = "";
     }
+    syncExportGate();
     try { localStorage.setItem(LS_STATE, JSON.stringify(state)); } catch (e) {}
+  }
+
+  /* Reports are only emitted from an error-free plan. The design file
+     (.json) stays available so unfinished work can always be saved.     */
+  function syncExportGate() {
+    const errs = plan ? plan.msgs.filter(m => m.level === "err").length : 0;
+    const blocked = !plan || !plan.ok || errs > 0;
+    ["#exp-md", "#exp-csv-all", "#exp-csv-subnets", "#exp-csv-routes", "#exp-csv-nsg"].forEach(sel => {
+      const b = $(sel);
+      if (b) { b.disabled = blocked; b.setAttribute("aria-disabled", blocked ? "true" : "false"); }
+    });
+    const gate = $("#export-gate");
+    if (gate) {
+      gate.hidden = !blocked;
+      gate.textContent = blocked
+        ? `Reports are locked: fix ${errs || "the"} configuration error${errs === 1 ? "" : "s"} listed at the top first. The design file (.json) can still be saved.`
+        : "";
+    }
+    const tabBtn = $("#tabbtn-export");
+    if (tabBtn) tabBtn.classList.toggle("has-error", blocked);
   }
 
   // bind every static input (dynamic rows bind their own listeners)
