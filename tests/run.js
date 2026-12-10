@@ -702,11 +702,172 @@ section("Scenario 10, locked spokes");
     const s = E.defaultState(); s.spokes[1].locked = true; s.spokes[1].cidr = "10.4.4.0/22";
     const p = E.buildPlan(s);
     ok(/\| vnet-erp-prod-westeurope \|[^\n]*\| yes \|/.test(X.buildMarkdown(p, s, "2026-12-10")), "markdown report marks locked spokes");
-    ok(X.csvVnets(p).split("\r\n").some(l => l.startsWith("vnet-erp-prod-westeurope") && l.endsWith(",yes")), "VNet CSV has a Locked column");
+    ok(X.csvVnets(p).split("\r\n").some(l => l.startsWith("vnet-erp-prod-westeurope") && l.endsWith(",yes,Corp")), "VNet CSV has Locked and Archetype columns");
     const saved2 = JSON.parse(X.designJson(s, "x"));
     ok(saved2.version === 3 && saved2.state.spokes[1].locked === true && saved2.state.spokes[1].cidr === "10.4.4.0/22", "design file (schema 3) stores the lock and its range");
     const reloaded = E.buildPlan(Object.assign(E.defaultState(), saved2.state));
     ok(cidrs(reloaded)[2] === "10.4.4.0/22" && allocList(reloaded).find(a => a.id === 2).locked, "a saved design reloads with the lock intact");
+  }
+}
+
+/* ════════ scenario 11: spoke archetypes (Corp · Online · Sandbox) ═════ */
+section("Scenario 11, spoke archetypes");
+{
+  const allocsOf = (p) => p.pools.flatMap(x => x.allocs);
+  const nsgOf = (p, n) => p.nsgs.find(x => x.name === n);
+  const rtOf = (p, n) => p.routeTables.find(x => x.name === n);
+  const build = (mut) => { const s = E.defaultState(); if (mut) mut(s); return { s, p: E.buildPlan(s) }; };
+
+  /* Corp is the default and behaves as before */
+  {
+    const { p } = build();
+    ok(allocsOf(p).every(a => a.type === "corp") && !p.sandbox && p.summary.onlineSpokes === 0 && p.summary.sandboxVnets === 0, "default: every spoke is Corp, no sandbox, no Online objects");
+    ok(!rtOf(p, "RT-Spoke-AppGateway") && !nsgOf(p, "NSG-Spoke-AppGateway") && !nsgOf(p, "NSG-Spoke-Web-Online"), "default: no Application Gateway route table or NSG");
+    const web = nsgOf(p, "NSG-Spoke-Web").rules;
+    const https = web.find(r => r.name === "AllowHTTPS");
+    ok(https.src !== "Any" && https.src.includes("10.0.5.0/24") && https.src.includes("10.0.3.0/24"), "Corp web tier admits the inspectors' ranges, not Any", https.src);
+    ok(web.some(r => r.name === "AllowFromOwnSpoke" && r.src === "<own spoke VNet CIDR>"), "Corp web tier admits its own spoke");
+    ok(!p.nsgs.some(n => n.rules.some(r => r.action === "Allow" && r.dir === "Inbound" && r.src === "Any" && /^(80|443|80,443)$/.test(r.port))), "no NSG admits web ports from Any");
+    ok(nsgOf(p, "NSG-SharedServices").rules.every(r => r.dir === "Inbound"), "NSG-SharedServices carries no no-op outbound allow rules");
+  }
+  ok(nsgOf(build(s => { s.security.arch = "none"; }).p, "NSG-Spoke-Web").rules.find(r => r.name === "AllowHTTPS").src === "VirtualNetwork", "no inspection: web tier source is the VirtualNetwork tag");
+  {
+    /* Azure Firewall does not SNAT toward private ranges by default: an NSG that admitted only
+       AzureFirewallSubnet would drop every network-rule flow from other spokes and on-prem   */
+    const { s, p } = build(st => { st.security.arch = "azfw"; });
+    const w = nsgOf(p, "NSG-Spoke-Web").rules, src = w.find(r => r.name === "AllowHTTPS").src;
+    const M = C.parseCidr(s.azure.cidr), fw = p.hub.subnets.find(x => x.key === "azfw");
+    ok(src !== "Any" && src.split(", ")[0] === M.normalized && p.onprem.every(o => src.includes(o.cidr)),
+       "Azure Firewall: web tier admits the supernet and on-prem (un-SNAT'd clients), not Any", src);
+    ok(C.overlaps(M.base, M.prefix, fw.base, fw.prefix) && !w.some(r => r.name === "AllowFromOwnSpoke"),
+       "Azure Firewall: that source already covers AzureFirewallSubnet and the spoke itself");
+  }
+  ok(allocsOf(build(s => { s.spokes[0].type = "nonsense"; }).p)[0].type === "corp", "unknown type falls back to Corp");
+
+  /* Online: same routed spoke plus its own Application Gateway subnet, route table and NSG */
+  {
+    const { s, p } = build(st => { st.spokes[0].type = "online"; st.spokes[3].type = "Online"; st.spokes[2].type = "online"; });
+    const a = allocsOf(p);
+    const m = a.find(x => x.id === 1), sm = a.find(x => x.id === 4), lg = a.find(x => x.id === 3);
+    ok(m.type === "online" && m.template === "std22-online" && sm.template === "std24-online" && lg.template === "large20-online", "Online spokes use the Online templates (type is case-insensitive)");
+    ok(m.cidr === "10.4.0.0/22" && sm.cidr === "10.6.0.0/24", "Online does not change the allocation");
+    const agM = p.templates["std22-online"].find(t => t.tier === "appgw"), agS = p.templates["std24-online"].find(t => t.tier === "appgw");
+    ok(agM.prefix === 24 && agM.off === 512 && agM.rt === "appgw", "Medium Online: Application Gateway gets the recommended /24");
+    ok(agS.prefix === 26 && agS.off === 192 && /below the recommended/.test(agS.purpose), "Small Online: /26 with an explicit below-recommendation note");
+    const rtA = rtOf(p, "RT-Spoke-AppGateway"), rtW = rtOf(p, "RT-Spoke-Workloads");
+    const dflA = rtA.routes.filter(r => r.prefix === "0.0.0.0/0");
+    ok(rtA.bgp === "Disabled" && dflA.length === 1 && dflA[0].type === "Internet",
+       "RT-Spoke-AppGateway: 0.0.0.0/0 → Internet, BGP propagation off (v2 management plane)");
+    const lat = (t) => t.routes.filter(r => r.prefix !== "0.0.0.0/0").map(r => [r.name, r.prefix, r.type, r.nextHop].join("|")).join("\n");
+    ok(lat(rtA) === lat(rtW) && rtA.routes.length === rtW.routes.length, "RT-Spoke-AppGateway: every other route is the one RT-Spoke-Workloads carries");
+    /* forward leg (gateway subnet → hub) and return leg (hub → gateway subnet) must cross the same hop */
+    {
+      const viaOf = (r) => r.type === "Internet" ? "internet" : r.type === "Virtual Network" ? "direct" : (r.nextHop || "").split(" ")[0];
+      const effA = [{ prefix: m.cidr, src: "SYS", via: "intra-vnet" }, ...p.hub.prefixes.map(hp => ({ prefix: hp, src: "SYS", via: "peering" })),
+                    ...rtA.routes.map(r => ({ prefix: r.prefix, src: "UDR", via: viaOf(r) }))];
+      const effHub = [...p.hub.prefixes.map(hp => ({ prefix: hp, src: "SYS", via: "intra-vnet" })), ...a.map(x => ({ prefix: x.cidr, src: "SYS", via: "peering" })),
+                      ...udrs(rtOf(p, "RT-Platform-Workloads"))];
+      const agIp = C.intToIp(m.base + agM.off + 10);
+      ["dnsin", "dc", "kv"].forEach(k => {
+        const sn = p.hub.subnets.find(x => x.key === k);
+        if (!sn || k === "kv") return;   // private endpoints answer directly, UDRs do not apply to their returns
+        const fwd = lpm(effA, C.intToIp(sn.base + 4)).via, ret = lpm(effHub, agIp).via;
+        ok(fwd === p.ewHop.ip && ret === fwd, `Application Gateway ↔ ${sn.name}: both legs through the same inspection hop`, `fwd=${fwd} ret=${ret}`);
+      });
+      ok(lpm(effA, "20.50.1.1").via === "internet", "Application Gateway management-plane traffic leaves directly to the Internet");
+      ok(lpm(effA, C.intToIp(m.base + 10)).via === "intra-vnet", "Application Gateway → backends in its own spoke stay on the VNet system route");
+    }
+    const ag = nsgOf(p, "NSG-Spoke-AppGateway").rules;
+    ok(ag.some(r => r.src === "GatewayManager" && r.port === "65200-65535" && r.proto === "TCP") && ag.some(r => r.src === "AzureLoadBalancer") &&
+       ag.some(r => r.name === "AllowClients" && r.port === "80,443"), "NSG-Spoke-AppGateway carries the rules v2 requires");
+    ok(!ag.some(r => r.dir === "Outbound" && r.action === "Deny"), "NSG-Spoke-AppGateway never denies outbound (Internet must stay reachable)");
+    const wo = nsgOf(p, "NSG-Spoke-Web-Online").rules.filter(r => r.action === "Allow" && /80|443/.test(r.port) && r.name !== "AllowFromAppTier");
+    ok(wo.length === 1 && wo[0].src === "<own Application Gateway subnet>", "Online web tier admits only its own Application Gateway subnet");
+    ok(["RT-GatewaySubnet", "RT-Platform-Workloads"].every(n => rtOf(p, n).routes.some(r => r.prefix === m.cidr)) && p.capacity.guardrails[0].value.startsWith("6 /"),
+       "Online spokes stay peered and routed like Corp (per-spoke routes, peering count)");
+    ok(X.csvSubnets(p).split("\r\n").some(l => l.includes("snet-appgw-crm-prod-westeurope") && l.includes("10.4.2.0/24") && l.includes("rt-appgw-crm-prod-westeurope") && l.includes("nsg-appgw-crm-prod-westeurope")),
+       "subnet CSV: Application Gateway subnet with its own route table and NSG names");
+    ok(/\| vnet-crm-prod-westeurope \|[^\n]*\| Online \|/.test(X.buildMarkdown(p, s, "2026-12-10")), "markdown report shows the spoke type");
+    ok(X.csvVnets(p).split("\r\n").some(l => l.startsWith("vnet-crm-prod-westeurope") && l.endsWith(",Online")), "VNet CSV shows the archetype");
+    ok(!p.hasErrors, "Online design has no errors");
+  }
+  {
+    const tN = rtOf(build(st => { st.security.arch = "none"; st.spokes[0].type = "online"; }).p, "RT-Spoke-AppGateway");
+    ok(tN.routes.length === 1 && tN.routes[0].type === "Internet", "no inspection: the gateway table is just 0.0.0.0/0 → Internet");
+    const tF = rtOf(build(st => { st.security.arch = "azfw"; st.spokes[0].type = "online"; }).p, "RT-Spoke-AppGateway");
+    ok(tF.routes.some(r => r.name === "To-AzureFirewall-Direct") && tF.routes.filter(r => r.prefix === "0.0.0.0/0").every(r => r.type === "Internet") &&
+       !tF.routes.some(r => r.prefix === "0.0.0.0/0" && r.type === "Virtual Appliance"),
+       "Azure Firewall: gateway table keeps the firewall direct-return exemption, default route still Internet");
+  }
+  /* every template: subnets stay inside the spoke and never overlap */
+  {
+    const sizeOfTpl = { std22: 22, std24: 24, large20: 20 };
+    let bad = 0;
+    const { p } = build();
+    Object.entries(p.templates).forEach(([k, rows]) => {
+      const span = C.sizeOf(sizeOfTpl[k.replace("-online", "")]);
+      rows.forEach((r, i) => {
+        if (r.off % C.sizeOf(r.prefix) !== 0 || r.off + C.sizeOf(r.prefix) > span) bad++;
+        rows.forEach((q, j) => { if (j > i && r.off < q.off + C.sizeOf(q.prefix) && q.off < r.off + C.sizeOf(r.prefix)) bad++; });
+      });
+    });
+    ok(bad === 0, "every spoke template is aligned, inside its spoke and overlap-free");
+  }
+
+  /* Sandbox: isolated, outside the plan */
+  {
+    const { s, p } = build(st => {
+      st.spokes.push({ id: 9, name: "lab", env: "sandbox", size: "S", type: "sandbox" }, { id: 10, name: "poc", env: "sandbox", size: "M", type: "sandbox", locked: true, cidr: "10.4.200.0/22" });
+    });
+    ok(p.sandbox && p.sandbox.vnets.length === 2 && allocsOf(p).length === 5 && !allocsOf(p).some(a => a.id === 9 || a.id === 10), "sandbox VNets are not allocated from the pools");
+    const M = C.parseCidr(s.azure.cidr), B = C.parseCidr(p.sandbox.block);
+    ok(!C.overlaps(M.base, M.prefix, B.base, B.prefix) && !p.onprem.some(o => C.overlaps(o.base, o.prefix, B.base, B.prefix)), "sandbox block is outside the supernet and every on-prem prefix", p.sandbox.block);
+    ok(p.sandbox.vnets[0].cidr === "100.64.0.0/24" && p.sandbox.vnets[1].cidr === "100.64.0.0/22", "every sandbox reuses the same non-routable block (a lock on a sandbox is ignored)");
+    const everyRoute = p.routeTables.flatMap(r => r.routes.map(x => x.name + " " + x.prefix)).join("|");
+    ok(!/lab-sandbox|poc-sandbox|100\.64\./.test(everyRoute), "no route table mentions a sandbox VNet or its range");
+    ok(!p.nsgs.some(n => n.rules.some(r => /100\.64\./.test(r.src + r.dst))), "no NSG rule admits the sandbox range");
+    ok(p.capacity.guardrails[0].value.startsWith("6 /") && p.summary.totalSpokes === 5 && p.summary.sandboxVnets === 2, "sandboxes do not count against the peering limit or the spoke total");
+    ok(p.msgs.some(m => m.level === "info" && /sandbox VNets kept isolated/.test(m.title) && m.field === "spokes") && !p.hasErrors, "isolation is explained in a finding, without errors");
+    const md = X.buildMarkdown(p, s, "2026-12-10");
+    ok(/Sandbox VNets, isolated/.test(md) && /vnet-lab-sandbox-westeurope/.test(md), "markdown report lists sandbox VNets separately");
+    ok(X.csvVnets(p).split("\r\n").some(l => l.startsWith("vnet-lab-sandbox-westeurope,Sandbox (isolated),") && l.endsWith(",Sandbox")), "VNet CSV marks sandbox VNets as isolated");
+    ok(X.csvSubnets(p).split("\r\n").filter(l => l.startsWith("Sandbox,vnet-lab")).every(l => !/rt-lab/.test(l)), "sandbox subnets carry no route table");
+  }
+  {
+    const { p } = build(st => { st.onprem = [{ name: "cgnat", cidr: "100.64.0.0/12" }]; st.spokes.push({ id: 9, name: "lab", env: "sandbox", size: "S", type: "sandbox" }); });
+    ok(p.sandbox.block !== "100.64.0.0/16" && !C.overlaps(C.parseCidr(p.sandbox.block).base, 16, C.parseCidr("100.64.0.0/12").base, 12), "sandbox block moves when on-prem already uses 100.64.0.0/16", p.sandbox.block);
+  }
+  {
+    const { p } = build(st => {
+      st.azure.mode = "auto"; st.azure.cidr = "100.64.0.0/10";
+      st.onprem = [{ name: "a", cidr: "10.0.0.0/8" }, { name: "b", cidr: "172.16.0.0/12" }, { name: "c", cidr: "192.168.0.0/16" }];
+      st.spokes.push({ id: 9, name: "lab", env: "sandbox", size: "S", type: "sandbox" });
+    });
+    ok(p.msgs.some(m => m.level === "warn" && /No free non-routable block/.test(m.title)) &&
+       !p.msgs.some(m => /sandbox VNet.* kept isolated/.test(m.title) && /outside the supernet/.test(m.text)),
+       "sandbox: a warning replaces the 'outside the supernet' claim when every candidate block is taken");
+  }
+  {
+    const { p } = build(st => { st.spokes.push({ id: 9, name: "lab", env: "sandbox", size: "S" }); });
+    ok(p.msgs.some(m => m.level === "warn" && /Sandbox environment planned as a connected spoke/.test(m.title) && m.field === "spokes"), "environment 'sandbox' on a connected spoke raises a warning");
+    const { p: p2 } = build(st => { st.spokes = st.spokes.map(x => Object.assign({}, x, { type: "sandbox" })); });
+    ok(p2.ok && !p2.hasErrors && p2.summary.totalSpokes === 0 && p2.sandbox.vnets.length === 5, "a design with only sandbox VNets still builds (no routed spokes)");
+  }
+  /* the type is part of the saved design */
+  {
+    const { s } = build(st => { st.spokes[0].type = "online"; st.spokes[4].type = "sandbox"; });
+    const saved = JSON.parse(X.designJson(s, "x"));
+    const again = E.buildPlan(Object.assign(E.defaultState(), saved.state));
+    ok(saved.state.spokes[0].type === "online" && allocsOf(again).find(a => a.id === s.spokes[0].id).type === "online" &&
+       again.sandbox.vnets.length === 1 && again.sandbox.vnets[0].id === s.spokes[4].id,
+       "a saved design reloads with its spoke types");
+  }
+  /* archetypes compose with locks and with Auto mode */
+  {
+    const { p } = build(st => { st.azure.mode = "auto"; st.spokes[0].type = "online"; st.spokes[0].locked = true; st.spokes[0].cidr = "10.0.64.0/22"; st.spokes[4].type = "sandbox"; });
+    const a = allocsOf(p).find(x => x.id === 1);
+    ok(a.cidr === "10.0.64.0/22" && a.locked && a.type === "online" && p.sandbox.vnets.length === 1 && !p.hasErrors, "auto mode: locked Online spoke and a sandbox coexist");
+    ok(!p.pools.some(pl => /test/.test(pl.name)), "auto mode: a sandbox does not create an environment pool");
   }
 }
 

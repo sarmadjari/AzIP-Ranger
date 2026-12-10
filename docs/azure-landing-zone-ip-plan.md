@@ -1,7 +1,7 @@
 # Azure Landing Zone – IP Addressing Scheme & Network Security Design
 
 ## Document Control
-- **Version:** 5.4
+- **Version:** 5.5
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -223,6 +223,8 @@ Both DNS Resolver subnets are associated with `RT-Platform-Workloads` (Section 7
 
 > **Spoke /22 utilisation**: The five subnets above consume 512 of the 1,024 addresses in the /22. The upper /23 (offsets +512 through +1023) is **reserved for future expansion** (e.g., additional tiers, dedicated AKS node pools, Private Endpoint growth). Effective usable host count across the five subnets is **487** (512 − 5 subnets × 5 Azure-reserved addresses), not the 1,019 a single flat /22 subnet would give, see Section 16.
 
+> **Online variant**: an Online spoke (Section 22.1.2) uses the same five subnets and adds `snet-appgw` at offset **+512 as a `/24`**, the size Microsoft recommends for Application Gateway v2, leaving the last `/24` (+768) reserved. The gateway subnet takes its own route table and NSG (Sections 7.9 and 9.10), never `RT-Spoke-Workloads`. A Large (`/20`) Online spoke stays workload-defined: carve a dedicated `/24` for the gateway and give it the same two objects.
+
 ### 4.2.1 Small Spoke Template (`/24`)
 
 The /22 template **cannot** be applied to Small spokes: its five subnets alone span 512 addresses, double a /24. The standard /24 carve is:
@@ -235,6 +237,8 @@ The /22 template **cannot** be applied to Small spokes: its five subnets alone s
 | Subnet-Reserved | +160 | /27 + /26 (`+192`) | Future use | - | - |
 
 > Small spokes collapse web+app into one tier (the usual shape of dev/test and small production workloads) while keeping the **same NSG and route-table objects** as Medium spokes, so promotion testing exercises identical security semantics. A workload that needs the full 3-tier layout requests a Medium (`/22`) instead of overstuffing a /24.
+
+> **Online variant**: a Small Online spoke turns the last `/26` (+192) into `snet-appgw`. A `/26` is below the `/24` Microsoft recommends for Application Gateway v2 (about 58 instances at most, less room for autoscale and upgrades): acceptable for small or non-production workloads, otherwise request a Medium. The combined workload subnet then takes `NSG-Spoke-Web-Online` (Section 9.7), because the gateway is what reaches it.
 
 ### 4.3 Hub-Spoke VNet Peering Configuration
 
@@ -548,6 +552,21 @@ These work without SNAT because of a documented Standard Load Balancer property:
 
 > **Note**: Routes are identical to `RT-Platform-Workloads`; `RT-Management` is kept as a **separate** route table object so management-VNet route changes can be made without touching shared-services subnets (blast-radius isolation), at the cost of one more object to maintain. Merge into `RT-Platform-Workloads` if you prefer fewer objects.
 
+### 7.9 RT-Spoke-AppGateway (Application Gateway subnet of Online spokes)
+
+| Route Name | Address Prefix | Next Hop Type | Next Hop Address |
+|------------|----------------|---------------|------------------|
+| To-Internet | `0.0.0.0/0` | Internet | - |
+| *every other route of `RT-Spoke-Workloads`* | hub prefixes, other spokes, on-premises, direct-return exemptions (Section 7.1) | unchanged | unchanged |
+
+**BGP Propagation**: Disabled
+
+> **One difference from `RT-Spoke-Workloads`, the default route**: Application Gateway v2 needs a direct path to the Internet for its management plane. Sending `0.0.0.0/0` through a virtual appliance, a hub or on-premises is **not supported** for v2, and a default route learned over BGP breaks it; propagation off and `0.0.0.0/0 → Internet` are the supported adjustments ([Application Gateway infrastructure configuration](https://learn.microsoft.com/en-us/azure/application-gateway/configuration-infrastructure#supported-user-defined-routes)).
+
+> **Why the other routes stay**: the gateway talks to the hub (the DNS inbound endpoint `10.0.32.4` that every spoke resolves through, Key Vault for certificates) and may serve internal clients on a private frontend. Hub subnets send spoke-bound replies to the East-West inspector (`RT-Platform-Workloads`), so the request has to cross the same hop: otherwise the reply reaches an inspector that never saw the request and is dropped (Section 6.7), and a gateway that cannot resolve names does not work. These routes carry private prefixes only, so management-plane traffic is untouched. Microsoft documents the same pattern, `0.0.0.0/0 → Internet` plus private prefixes to the firewall ([backend health troubleshooting](https://learn.microsoft.com/en-us/troubleshoot/azure/application-gateway/application-gateway-backend-health-troubleshooting#backend-health-status-unknown), [Firewall and Application Gateway](https://learn.microsoft.com/en-us/azure/architecture/example-scenario/gateway/firewall-application-gateway)), and also warns that UDRs on this subnet can turn backend health to *Unknown*: check it after associating the table.
+
+> **Inbound path**: Internet → Application Gateway public frontend (WAF) → web tier in the same spoke (VNet system route, the spoke's own prefix is more specific than any UDR) → reply back through the gateway. Nothing on this path crosses the hub, which is why CAF keeps L7 inbound out of the hub (Section 5). A backend in another spoke is reached through the East-West inspector like any lateral flow.
+
 ---
 
 ## 8. BGP Propagation Guardrails
@@ -568,6 +587,7 @@ These work without SNAT because of a documented Standard Load Balancer property:
 | RT-Platform-Workloads | Disabled | Force all traffic through NVA via explicit UDRs (shared by platform and shared-services subnets) |
 | RT-NVA-Mgmt | Disabled | Management plane follows the same inspected paths as platform workloads (Section 7.7). |
 | RT-Management | Disabled | Identical routes to RT-Platform-Workloads; separate object for blast-radius isolation (Section 7.8). |
+| RT-Spoke-AppGateway (Online spokes) | Disabled | Keeps a BGP-learned default route away from Application Gateway v2, whose management plane needs direct Internet (Section 7.9). |
 
 > **Reference**: [VPN Gateway - BGP route propagation must be enabled](https://learn.microsoft.com/en-us/azure/vpn-gateway/vpn-gateway-about-vpn-gateway-settings#gateway-subnet)
 
@@ -686,8 +706,9 @@ Applies to **all** East-West internal subnets: `Subnet-EW-Internal` (+ `Subnet-E
 
 | Priority | Name | Direction | Source | Destination | Port | Protocol | Action |
 |----------|------|-----------|--------|-------------|------|----------|--------|
-| 200 | AllowOutboundToSpokes | Outbound | Any | `10.4.0.0/14` | Any | Any | Allow |
-| 210 | AllowOutboundToInternet | Outbound | Any | Internet | 443 | TCP | Allow |
+| *(none)* | - | Outbound | - | - | - | - | - |
+
+> **No outbound rules**: egress from these subnets is governed at the inspector, through the `0.0.0.0/0` route of `RT-Platform-Workloads`. Outbound *allow* rules without an outbound *deny* change nothing (the platform default already allows), and they read as if they restricted something. Revisions up to 5.4 listed two such rules; they are removed. Add outbound rules only together with an explicit `DenyAllOutbound` and the complete dependency list (AD replication, DNS, time, updates, monitoring).
 
 > **Note**: DNS rules removed from this NSG. DNS Resolver subnets do not support NSGs. DNS traffic is allowed by Azure platform for the resolver service.
 
@@ -695,12 +716,17 @@ Applies to **all** East-West internal subnets: `Subnet-EW-Internal` (+ `Subnet-E
 
 | Priority | Name | Direction | Source | Destination | Port | Protocol | Action |
 |----------|------|-----------|--------|-------------|------|----------|--------|
-| 100 | AllowHTTPS | Inbound | Any | ASG-WebServers | 443 | TCP | Allow |
-| 110 | AllowHTTP | Inbound | Any | ASG-WebServers | 80 | TCP | Allow |
+| 100 | AllowHTTPS | Inbound | inspector ranges: `10.0.5.0/24` (EW SNAT), `10.0.3.0/24` (NS), plus chain segments | ASG-WebServers | 443 | TCP | Allow |
+| 110 | AllowHTTP | Inbound | same as rule 100 | ASG-WebServers | 80 | TCP | Allow |
+| 115 | AllowFromOwnSpoke | Inbound | `<own spoke VNet CIDR>` | ASG-WebServers | 80,443 | TCP | Allow |
 | 120 | AllowFromAppTier | Inbound | ASG-AppServers | ASG-WebServers | 8080 | TCP | Allow |
 | 140 | AllowBastionInbound | Inbound | `10.0.1.0/26` | Any | 22,3389 | TCP | Allow |
 | 150 | AllowAzureLoadBalancer | Inbound | AzureLoadBalancer | Any | Any | Any | Allow |
 | 4096 | DenyAllInbound | Inbound | Any | Any | Any | Any | Deny |
+
+> **The source is not `Any`**: by the time traffic reaches a spoke NIC it has been translated by an inspector. Calls from other spokes and from on-premises arrive post-SNAT from the East-West tier (Section 6.5), published Internet traffic from the North-South tier. Only those ranges and the spoke's own range (intra-spoke clients ride the VNet system route untranslated) are admitted. **Azure Firewall is the exception**: its network rules keep the client's own address (no SNAT toward private ranges by default, Section 6.5), while application rules, DNAT publishing and always-SNAT present `AzureFirewallSubnet`. The source is then the Azure supernet plus the on-prem prefixes (rule 115 is not needed), to be narrowed to `AzureFirewallSubnet` once the Firewall Policy forces SNAT. With no central inspection nothing is translated and the source is the `VirtualNetwork` service tag.
+
+> **Online spokes** use `NSG-Spoke-Web-Online` instead: one rule, `AllowFromAppGateway`, source = that spoke's Application Gateway subnet, ports 80,443. An Online workload is published only through its own gateway (Section 9.10).
 
 ### 9.8 NSG-Spoke-App (Example)
 
@@ -724,6 +750,19 @@ Applies to **all** East-West internal subnets: `Subnet-EW-Internal` (+ `Subnet-E
 | 4096 | DenyAllInbound | Inbound | Any | Any | Any | Any | Deny |
 
 > **Bastion ingress (rule 140 in Sections 9.7-9.9)**: the [Bastion NSG documentation](https://learn.microsoft.com/en-us/azure/bastion/bastion-nsg) requires every target-VM subnet to permit inbound 22/3389 from `AzureBastionSubnet` (`10.0.1.0/26`). With the custom `DenyAllInbound` at 4096, the platform default `AllowVnetInBound` (65000) is never evaluated, so without this rule all Bastion sessions into spokes are blocked. Scope the destination to the relevant ASGs if you want tier-level precision.
+
+### 9.10 NSG-Spoke-AppGateway (Application Gateway subnet of Online spokes)
+
+| Priority | Name | Direction | Source | Destination | Port | Protocol | Action |
+|----------|------|-----------|--------|-------------|------|----------|--------|
+| 100 | AllowClients | Inbound | Internet | `<own Application Gateway subnet>` | 80,443 | TCP | Allow |
+| 110 | AllowGatewayManager | Inbound | GatewayManager | Any | 65200-65535 | TCP | Allow |
+| 150 | AllowAzureLoadBalancer | Inbound | AzureLoadBalancer | Any | Any | Any | Allow |
+| 4096 | DenyAllInbound | Inbound | Any | Any | Any | Any | Deny |
+
+> **Required by Application Gateway v2** ([infrastructure configuration](https://learn.microsoft.com/en-us/azure/application-gateway/configuration-infrastructure#network-security-groups)): the listener ports from the expected clients, `GatewayManager` on `65200-65535` for backend-health reporting, and the `AzureLoadBalancer` probes. Everything else inbound may be denied.
+
+> **Never deny outbound to the Internet here**: the default outbound allow must stay, so this NSG has no outbound rules. When Azure Front Door is the only entry point, narrow rule 100 to the `AzureFrontDoor.Backend` service tag. A private frontend for internal clients needs one more rule on the listener ports, sourced as in Section 9.7.
 
 ---
 
@@ -1071,7 +1110,7 @@ Rules carried over: only **one** `AzureFirewallSubnet` per VNet; `AzureFirewallM
 ## 22. Catalog-driven spokes & CAF naming
 
 ### 22.1 Free-form spoke catalog
-Spokes are a list of `{ name, environment, size }`, environments are **labels, not pools**. Sizes follow the Section 4.1.1 T-shirt catalog (S /24 · M /22 · L /20, extensible via `config.js`).
+Spokes are a list of `{ name, environment, size, type }`, environments are **labels, not pools**, and `type` is the CAF archetype (Section 22.1.2, default Corp). Sizes follow the Section 4.1.1 T-shirt catalog (S /24 · M /22 · L /20, extensible via `config.js`).
 
 - **Reference mode** allocates **by size** into the standard pools: M+L → `10.4.0.0/15` (two-pointer: M bottom-up, L top-down), S → `10.6.0.0/16` with `10.7.0.0/16` as overflow. Custom prefixes require Auto mode.
 - **Auto mode** creates one right-sized pool per environment (next-power-of-two, optional ≈2× headroom); prefixes ≤ /20 fill top-down, the rest bottom-up by ascending prefix.
@@ -1092,6 +1131,26 @@ Allocation is recomputed on every change, so an unlocked spoke can receive a dif
 | Fragmentation | Locked Mediums can leave free space that no longer holds a whole Large. The spoke that cannot be placed gets its own error naming the pool. |
 
 **Operating rule**: lock a spoke at the moment its range is reserved in IPAM (Section 4.4), and unlock it only when the landing zone is decommissioned and the reservation released. The lock and its range are stored in the design file (`locked` and `cidr` on the spoke, file schema 3); files saved by earlier versions load unchanged, with every spoke unlocked.
+
+#### 22.1.2 Spoke archetypes (Corp · Online · Sandbox)
+
+CAF groups workload landing zones by how they connect, not by environment ([management groups](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/landing-zone/design-area/resource-org-management-groups)). Each spoke carries one type:
+
+| | **Corp** (default) | **Online** | **Sandbox** |
+|---|---|---|---|
+| Purpose | Internal workloads that need the corporate network | Workloads with public inbound | Experiments and proofs of concept |
+| Hub peering | Yes | Yes | **No** |
+| Address range | From the Section 4 pools | From the Section 4 pools | Not from the plan: every sandbox reuses one non-routable block |
+| Routing | `RT-Spoke-Workloads` | `RT-Spoke-Workloads`, plus `RT-Spoke-AppGateway` on the gateway subnet: same routes, default route to Internet (Section 7.9) | None |
+| Public inbound | None (policy G-7 denies public IPs) | Its own Application Gateway (WAF) in the spoke; Azure Front Door in front for global entry | Out of scope |
+| Extra subnet | - | `snet-appgw`: `/24` in a Medium, `/26` in a Small (Section 4.2) | - |
+| Web tier NSG | What the inspector presents + own spoke (Section 9.7) | Only its own Application Gateway subnet | Template defaults |
+| Counts against hub peerings, UDRs, ER prefixes | Yes | Yes | **No** |
+| Lock (Section 22.1.1) | Yes | Yes | Not applicable |
+
+**Sandbox isolation**: CAF requires sandbox subscriptions to stay disconnected from the landing zones, with no peering and no ExpressRoute/VPN ([sandbox environments](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/considerations/sandbox-environments)). A sandbox therefore takes nothing from the address plan. The tool gives every sandbox the same non-routable block, `100.64.0.0/16` by default (it moves to another block if the supernet or an on-prem prefix already uses that one), sized by the T-shirt. Because the block is reused, it must never be peered or advertised; outbound access needs the sandbox's own NAT gateway, since default outbound access is retired (Section 12.6). A spoke whose *environment* is `sandbox` but whose type is Corp or Online raises a warning: the label says isolated, the plan connects it.
+
+**Online publishing**: the gateway reaches backends in its own spoke directly and everything else (hub DNS, Key Vault, a backend in another spoke) through the East-West inspector; only its default route differs, pointing to the Internet as v2 requires (Section 7.9). An Online spoke is otherwise a normal routed spoke: its east-west, on-premises and outbound traffic is inspected exactly like a Corp spoke's.
 
 ### 22.2 Naming convention ([CAF abbreviations](https://learn.microsoft.com/azure/cloud-adoption-framework/ready/azure-best-practices/resource-abbreviations))
 
@@ -1120,6 +1179,7 @@ All selectable values live in `js/config.js` (`AZIP_CONFIG`): Azure regions, env
 3. ER + VPN together ⇒ ER is the primary (solid), VPN the backup (dashed), matching Section 1.1's "VPN is backup only".
 4. **Region-2 reservation** (`10.8.0.0/13` in the reference plan): an equal-sized block kept unallocated so a second region can deploy the identical template later without renumbering, purely an IP-plan reservation, nothing is created in Azure (CAF: plan per region, non-overlapping).
 5. **Locked spokes** keep their stored range through every rebuild; unlocked spokes are re-packed around them, and an unusable lock is an error, never a silent move (Section 22.1.1).
+6. **Sandbox VNets** are never peered, never routed and never counted: no route table, NSG source, peering or capacity figure mentions them (Section 22.1.2). **Online spokes** add an Application Gateway subnet with its own route table and NSG.
 
 ---
 
@@ -1177,6 +1237,7 @@ All selectable values live in `js/config.js` (`AZIP_CONFIG`): Azure regions, env
 | **Gateway Load Balancer (transparent NVA insertion)** | https://learn.microsoft.com/en-us/azure/load-balancer/gateway-overview |
 | **CAF resource naming** | https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/resource-naming |
 | **CAF resource abbreviations** | https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/resource-abbreviations |
+| **Application Gateway infrastructure configuration (subnet size, NSG, UDR rules)** | https://learn.microsoft.com/en-us/azure/application-gateway/configuration-infrastructure |
 | **Azure subscription & service limits** | https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/azure-subscription-service-limits |
 | **Azure Firewall hub-and-spoke routing (hub workloads, hub-prefix UDR pitfalls)** | https://learn.microsoft.com/en-us/azure/firewall/firewall-multi-hub-spoke |
 | **Virtual Network FAQ (usable address ranges, RFC 6598)** | https://learn.microsoft.com/en-us/azure/virtual-network/virtual-networks-faq |

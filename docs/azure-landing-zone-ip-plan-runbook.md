@@ -1,7 +1,7 @@
 # Azure Landing Zone IP Plan – Implementation & Troubleshooting Runbook
 
 ## Document Control
-- **Version:** 5.4
+- **Version:** 5.5
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -88,6 +88,10 @@ The IP Plan is **one specification published as three files**. Section numbers a
 - [ ] Configure Private Endpoints per Section 11
 - [ ] **Set** `privateEndpointNetworkPolicies = Enabled` on PE subnets (or `NetworkSecurityGroupEnabled` if only NSG enforcement is needed)
 - [ ] Online spokes only: deploy the application's **AppGW/WAF inside the spoke** (Section 1.2.2, Section 5 inbound note), never in the hub
+  - [ ] Create `snet-appgw` from the Online template (Section 4.2) and associate `RT-Spoke-AppGateway`: the `RT-Spoke-Workloads` routes with the default route changed to `0.0.0.0/0 → Internet`, BGP propagation off (Section 7.9)
+  - [ ] Apply `NSG-Spoke-AppGateway` (GatewayManager `65200-65535`, AzureLoadBalancer, listener ports; no outbound deny) and `NSG-Spoke-Web-Online` on the web tier (Sections 9.7, 9.10)
+  - [ ] Verify the gateway resolves names through the hub DNS endpoint and that backend health shows Healthy, not Unknown
+- [ ] Sandbox subscriptions: **no peering, no route table, no gateway** (Section 22.1.2); assign the *deny cross-subscription peering* policy and give the VNet its own NAT gateway for outbound
 
 ### Phase 6: DNS & Private Endpoint Resolution
 - [ ] Create every Private DNS zone listed in Section 11.5.1 for the services in scope
