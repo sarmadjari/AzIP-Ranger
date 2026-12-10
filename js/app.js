@@ -210,11 +210,13 @@
     state.security.azfwMgmt = $("#azfw-mgmt").checked;
     state.security.ewSingleArm = $("#sec-ew-single").checked;
     state.security.nvaMgmtOob = $("#sec-mgmt-oob").checked;
+    // forced on (and locked) while a dedicated inbound group exists: then the stored choice is kept
+    if (!$("#sec-ns-inbound").disabled) state.security.nsInbound = $("#sec-ns-inbound").checked;
     state.services.bastion = $("#svc-bastion").checked;
     state.services.dns = $("#svc-dns").checked;
     state.services.dc = true;                       // domain controllers follow the Identity VNet tickbox
     state.services.mon = $("#svc-mon").checked;
-    state.services.kv = $("#svc-kv").checked;
+    state.services.backup = $("#svc-backup").checked;
     state.services.jump = $("#svc-jump").checked;
     state.services.pe = $("#svc-pe").checked;
     state.services.mgmt = $("#svc-mgmt").checked;
@@ -224,6 +226,11 @@
     const n = parseInt(v, 10);
     if (isNaN(n)) return dflt;
     return Math.min(max, Math.max(min, n));
+  }
+
+  /* what an NVA group does; older designs carry only `standalone` */
+  function groupRole(g) {
+    return g && (g.role === "inbound" || g.role === "proxy" || g.role === "chain") ? g.role : (g && g.standalone ? "proxy" : "chain");
   }
 
   /* migrate older saved designs (count-based spokes, nsMode tiers) */
@@ -237,7 +244,8 @@
       o.max = Math.max(o.min, clampInt(o.max, 1, 50, 4));
       o.name = typeof o.name === "string" ? o.name : "";
       o.names = Array.isArray(o.names) ? o.names : [];
-      o.standalone = !!o.standalone;
+      o.role = groupRole(o);
+      o.standalone = o.role !== "chain";
       return o;
     };
     const mk = (cfg, legacyCount, legacyMode) => {
@@ -272,6 +280,15 @@
     st.azure.layout = "minimal";
     const pf = st.platform || {};
     st.platform = { identity: pf.identity !== false && st.services.dc !== false, management: pf.management !== false, security: pf.security === true };
+    // IP Plan 6.2: Key Vault endpoints share the platform private-endpoint subnet, and the Backup
+    // and Update Management subnets are planned no more. Say so once, for a design that had them.
+    const sv = st.services || (st.services = {});
+    if (("kv" in sv || !("backup" in sv)) && st.platform.management && (sv.kv || sv.mgmt)) {
+      setTimeout(() => toast("Management VNet updated: Key Vault endpoints now share the platform private-endpoint subnet, and the Update Management and Backup subnets are no longer planned. Tick Backup servers if you run them."), 0);
+    }
+    delete sv.kv;
+    sv.backup = sv.backup === true;
+    s.nsInbound = !!s.nsInbound;
     // ... and no naming field: it keeps the descriptive names it was deployed with
     st.azure.naming = st.azure.naming === "caf" ? "caf" : "legacy";
     if (!Array.isArray(st.spokes)) {
@@ -309,12 +326,14 @@
     $("#azfw-mgmt").checked = state.security.azfwMgmt;
     $("#sec-ew-single").checked = !!state.security.ewSingleArm;
     $("#sec-mgmt-oob").checked = !!state.security.nvaMgmtOob;
+    $("#sec-ns-inbound").disabled = false;
+    $("#sec-ns-inbound").checked = !!state.security.nsInbound;
     $("#az-hubtight").checked = !!state.azure.hubTight;
     $("#az-caf").checked = state.azure.naming === "caf";
     $("#svc-bastion").checked = state.services.bastion;
     $("#svc-dns").checked = state.services.dns;
     $("#svc-mon").checked = state.services.mon;
-    $("#svc-kv").checked = state.services.kv;
+    $("#svc-backup").checked = !!state.services.backup;
     $("#svc-jump").checked = state.services.jump;
     $("#svc-pe").checked = state.services.pe;
     $("#svc-mgmt").checked = state.services.mgmt;
@@ -612,20 +631,33 @@
     const tier = state.security[k];
     if (!tier || !Array.isArray(tier.groups)) return;
     wrap.innerHTML = "";
-    const entryIdx = tier.groups.findIndex(g => !g.standalone);
+    /* names and chain positions come from the engine, so a hint never drifts from the plan */
+    const single = state.security.arch === "single";
+    wrap.dataset.arch = state.security.arch;
+    const internet = k === "ns";                       // the tier that faces the Internet
+    const named = E.groupNames(internet && single ? "fw" : k, k === "ew" ? "East-West" : single ? "Inspection" : "North-South", tier.groups);
+    const roles = internet
+      ? [["chain", single ? "In the chain" : "In the outbound chain"], ["inbound", "Inbound only"], ["proxy", "Explicit proxy"]]
+      : [["chain", "In the chain"], ["proxy", "Outside the chain"]];
     tier.groups.forEach((g, gi) => {
       const row = document.createElement("div");
       row.className = "group-row";
       const kindName = `${k}-g${gi}-kind`;
-      const gslug = (g.name || (gi === 0 ? k : k + (gi + 1))).toLowerCase().replace(/[^a-z0-9]+/g, "") || k;
-      const pillTxt = g.standalone ? "solo" : gi === entryIdx ? "entry" : "#" + (gi + 1);
-      const pillCls = g.standalone ? "info" : gi === entryIdx ? "ok" : "neutral";
-      const pillTip = g.standalone ? "Standalone, reached directly (e.g., explicit proxy), not in the chain. VIP from the ladder (.101+) in the entry group's subnet"
-        : gi === entryIdx ? "Entry point, route tables send traffic here (VIP .100 of the tier's internal subnet)"
-        : "Chain hop, gets its own /24 internal subnet with VIP .100; the previous hop's route table forwards to it";
+      const n = named[gi];
+      const gslug = n.group;
+      const last = n.role === "chain" && n.chainIdx === n.nChain;
+      const pillTxt = n.role === "inbound" ? "inbound" : n.role === "proxy" ? (internet ? "proxy" : "direct") : `hop ${n.chainIdx}`;
+      const pillCls = n.role !== "chain" ? "info" : n.chainIdx === 1 ? "ok" : "neutral";
+      /* a short label beside the role, the full explanation as its tooltip */
+      const [side, sideTip] = n.role === "inbound" ? ["behind the public load balancer", "Receives Internet inbound through the public load balancer. Not part of the outbound chain."]
+        : n.role === "proxy" ? ["clients address it directly", "Outside the chain: no route points here. Clients address it themselves, for example an explicit proxy."]
+        : n.nChain === 1 ? ["route tables point here", "Route tables send traffic to this group (VIP .100 of the tier's internal subnet)."]
+        : n.chainIdx === 1 ? [internet && !single ? "workload side" : "first hop", "First hop: route tables send traffic here (VIP .100 of the tier's internal subnet)."]
+        : last ? [internet ? "Internet side" : "last hop", internet ? "Last hop: outbound traffic leaves to the Internet here. The only hop with a NIC in the Internet-facing subnet." : "Last hop: delivers inspected traffic to its destination."]
+        : ["middle hop", "Has its own /24 subnet (VIP .100). The route table of the hop before it forwards here."];
       row.innerHTML =
         `<div class="tier-head">
-           <span class="pill ${pillCls} adv" title="${pillTip}">${pillTxt}</span>
+           <span class="pill ${pillCls} adv" title="${esc(sideTip)}">${pillTxt}</span>
            <input type="text" class="g-name adv" autocomplete="off" spellcheck="false" placeholder="group name… e.g. fortigate" aria-label="NVA group ${gi + 1} name" value="${esc(g.name || "")}">
            <div class="seg compact" role="radiogroup" aria-label="Group ${gi + 1} deployment model">
              <label class="seg-opt"><input type="radio" name="${kindName}" value="vm"${g.kind !== "vmss" ? " checked" : ""}><span>VMs</span></label>
@@ -633,24 +665,25 @@
            </div>
            <button class="btn icon-btn g-up adv" type="button" aria-label="Move group ${gi + 1} up"${gi === 0 ? " disabled" : ""}>↑</button>
            <button class="btn icon-btn g-down adv" type="button" aria-label="Move group ${gi + 1} down"${gi === tier.groups.length - 1 ? " disabled" : ""}>↓</button>
-           <button class="btn danger-ghost g-del adv" type="button" aria-label="Remove group ${gi + 1}"${tier.groups.length === 1 ? " disabled" : ""}>✕</button>
          </div>
          <div class="tier-head adv">
-           <label class="check g-sa" title="Standalone groups sit outside the chain, no UDR points at them; clients reach them directly (explicit proxy pattern)."><input type="checkbox" class="g-alone"${g.standalone ? " checked" : ""}><span>standalone <small>(e.g., explicit proxy, not chained)</small></span></label>
+           <select class="g-role" aria-label="Group ${gi + 1} role" title="${esc(sideTip)}">${roles.map(([v, t]) => `<option value="${v}"${n.role === v ? " selected" : ""}>${t}</option>`).join("")}</select>
+           <span class="hint g-side" title="${esc(sideTip)}">${esc(side)}</span>
          </div>
          <div class="tier-controls">` +
         (g.kind === "vmss"
           ? `<label class="count-field"><span>Min</span><input type="number" class="g-min" min="1" max="50" step="1" value="${g.min}" inputmode="numeric"></label>
              <label class="count-field"><span>Max</span><input type="number" class="g-max" min="1" max="50" step="1" value="${g.max}" inputmode="numeric"></label>
              <span class="hint" style="align-self:center">vmss-${esc(gslug)}</span>`
-          : `<label class="count-field"><span>NVAs</span><select class="g-count">${(CFG.nvaVmCounts && CFG.nvaVmCounts.length ? CFG.nvaVmCounts : [1, 2, 3]).map(n => `<option value="${n}"${g.count === n ? " selected" : ""}>${n}</option>`).join("")}</select></label>
+          : `<label class="count-field"><span>NVAs</span><select class="g-count">${(CFG.nvaVmCounts && CFG.nvaVmCounts.length ? CFG.nvaVmCounts : [1, 2, 3]).map(n2 => `<option value="${n2}"${g.count === n2 ? " selected" : ""}>${n2}</option>`).join("")}</select></label>
              <div class="nva-names g-names adv">` +
               Array.from({ length: g.count }, (_, i) =>
                 `<input type="text" autocomplete="off" spellcheck="false" placeholder="nva-${esc(gslug)}-0${i + 1}…" aria-label="Group ${gi + 1} NVA ${i + 1} name" value="${esc((g.names && g.names[i]) || "")}" data-i="${i}">`).join("") +
              `</div>`) +
-        `</div>`;
+        `<button class="btn danger-ghost g-del adv" type="button" aria-label="Remove group ${gi + 1}"${tier.groups.length === 1 ? " disabled" : ""}>✕</button>
+         </div>`;
       row.querySelector(".g-name").addEventListener("input", (e) => { g.name = e.target.value; recompute(false); });
-      row.querySelector(".g-alone").addEventListener("change", (e) => { g.standalone = e.target.checked; renderTierGroups(k); recompute(); });
+      row.querySelector(".g-role").addEventListener("change", (e) => { g.role = e.target.value; g.standalone = g.role !== "chain"; renderTierGroups(k); recompute(); });
       row.querySelectorAll(`input[name="${kindName}"]`).forEach(r =>
         r.addEventListener("change", () => { g.kind = r.value; renderTierGroups(k); recompute(); }));
       const sel = row.querySelector(".g-count");
@@ -684,7 +717,8 @@
     // group rows are rebuilt only when the group count changes (keeps typing focus)
     ["ns", "ew"].forEach(k => {
       const t = state.security[k];
-      if (t && Array.isArray(t.groups) && $(`#${k}-groups`) && $(`#${k}-groups`).childElementCount !== t.groups.length) renderTierGroups(k);
+      const gw = $(`#${k}-groups`);
+      if (t && Array.isArray(t.groups) && gw && (gw.childElementCount !== t.groups.length || gw.dataset.arch !== arch)) renderTierGroups(k);
     });
     $("#nva-config").hidden = !(arch === "dual" || arch === "single");
     $("#tier-ns").hidden = !(arch === "dual" || arch === "single");
@@ -695,7 +729,12 @@
       const t = state.security[k];
       const el = $(`#${k}-badge`);
       if (!el || !t || !Array.isArray(t.groups) || !t.groups.length) return;
-      if (t.groups.length > 1) { el.textContent = `${t.groups.length} groups · chained`; el.className = "pill info"; }
+      if (t.groups.length > 1) {
+        const nOf = (r) => t.groups.filter(g => groupRole(g) === r).length;
+        const nCh = nOf("chain"), nIn = k === "ns" ? nOf("inbound") : 0, nPx = t.groups.length - nCh - nIn;
+        el.textContent = [(k === "ns" && arch === "dual" ? "Outbound: " : "") + `${nCh} hop${nCh === 1 ? "" : "s"}`, nIn ? `${nIn} inbound` : "", nPx ? `${nPx} ${k === "ns" ? "proxy" : "direct"}` : ""].filter(Boolean).join(" · ");
+        el.className = "pill info";
+      }
       else {
         const g = t.groups[0];
         if (g.kind === "vmss") { el.textContent = `VMSS ${g.min}–${g.max} · VIP .100`; el.className = "pill info"; }
@@ -743,6 +782,15 @@
     const chained = (arch === "dual" || arch === "single") && state.security.azfwAdd;
     $("#azfw-add-block").hidden = !(arch === "dual" || arch === "single");
     $("#row-ew-single").hidden = arch !== "dual";
+    {
+      // a dedicated inbound group always brings its public load balancer: the option is then on and locked
+      const nva = arch === "dual" || arch === "single";
+      const hasInG = nva && ((state.security.ns && state.security.ns.groups) || []).some(g => groupRole(g) === "inbound");
+      const cb = $("#sec-ns-inbound");
+      $("#row-ns-inbound").hidden = !nva;
+      cb.disabled = hasInG;
+      cb.checked = hasInG || !!state.security.nsInbound;
+    }
     $("#row-mgmt-oob").hidden = !(arch === "dual" || arch === "single");
     $("#azfw-add-arch").textContent = arch === "single" ? "single" : "dual";
     $("#azfw-tier-row").hidden = !(chained && arch === "dual");
@@ -752,14 +800,14 @@
     $("#azfw-pos-row").hidden = !chained;
     if (chained) {
       const tierKey = arch === "single" ? "ns" : (state.security.azfwTier === "ew" ? "ew" : "ns");
-      const gs = ((state.security[tierKey] && state.security[tierKey].groups) || []).filter(g => !g.standalone);
+      const gs = ((state.security[tierKey] && state.security[tierKey].groups) || []).filter(g => groupRole(g) === "chain");
       const cur = clampInt(state.security.azfwPos, 1, gs.length + 1, 1);
       state.security.azfwPos = cur;
       const nameOf = (g, i) => (g && g.name && g.name.trim()) || `group ${i + 1}`;
       $("#azfw-pos").innerHTML = Array.from({ length: gs.length + 1 }, (_, i) => {
         const pp = i + 1;
-        const lbl = pp === 1 ? `1, entry (before ${nameOf(gs[0], 0)})`
-          : pp === gs.length + 1 ? `${pp}, last (after ${nameOf(gs[gs.length - 1], gs.length - 1)}, egress side)`
+        const lbl = pp === 1 ? `1, first hop (before ${nameOf(gs[0], 0)})`
+          : pp === gs.length + 1 ? `${pp}, last hop (after ${nameOf(gs[gs.length - 1], gs.length - 1)})`
           : `${pp}, after ${nameOf(gs[pp - 2], pp - 2)}`;
         return `<option value="${pp}"${pp === cur ? " selected" : ""}>${esc(lbl)}</option>`;
       }).join("");
@@ -875,6 +923,7 @@
     const s = plan.summary;
     const hops = [];
     if (plan.nsHop) hops.push(`Internet egress → <code>${plan.nsHop.ip}</code>`);
+    if (plan.inbound && plan.inbound.lb) hops.push(`Internet inbound → <code>${esc(plan.inbound.lb)}</code>`);
     if (plan.ewHop && (!plan.nsHop || plan.ewHop.ip !== plan.nsHop.ip)) hops.push(`East-West → <code>${plan.ewHop.ip}</code>`);
     $("#summary-cards").innerHTML =
       statCard("Architecture", `<small>${esc(s.arch)}</small>`, hops.join(" · ") || "system routing only") +
@@ -945,11 +994,13 @@
     });
     html += tbl(["Subnet", "CIDR", "Usable", "Purpose", "Route Table", "NSG"], rows);
 
-    if (plan.ilbs.length) {
-      html += `<h3 style="margin-top:14px">Internal Load Balancer VIPs</h3>`;
-      html += tbl(["ILB", "VIP", "Subnet", "Backend Pool", "Purpose"],
+    const pubLbs = plan.publicLbs || [];
+    if (plan.ilbs.length || pubLbs.length) {
+      html += `<h3 style="margin-top:14px">Load balancers</h3>`;
+      html += tbl(["Load balancer", "Frontend", "Subnet", "Backend Pool", "Purpose"],
+        pubLbs.map(l => `<tr><td>${esc(l.name)} <span class="muted">public</span></td><td>${esc(l.frontend)}</td><td>${esc(l.subnet)}</td><td>${esc(l.pool)}</td><td class="muted">${esc(l.purpose)}</td></tr>`).join("") +
         plan.ilbs.map(l => `<tr><td>${esc(l.name)}</td><td class="mono">${l.vip}</td><td>${esc(l.subnet)}</td><td>${esc(l.pool)}</td><td class="muted">${esc(l.purpose)}</td></tr>`).join(""));
-      html += `<p class="hint" style="margin-top:6px">Standard SKU with <b>HA Ports</b> + Floating IP; configure each VIP as a loopback on every NVA. <a class="ref" href="${MS}azure/architecture/networking/guide/network-virtual-appliance-high-availability" target="_blank" rel="noopener noreferrer" title="HA NVAs behind Standard Load Balancer, Microsoft Learn">ⓘ</a> 5-tuple session persistence for stateful inspection. Choosing a pattern (HA Ports vs Gateway Load Balancer vs SNAT vs Azure Firewall)? See the <a class="ref" href="${V.repoUrl}/blob/main/docs/highly-available-nvas.md" target="_blank" rel="noopener noreferrer" title="Highly Available NVAs, pattern-selection deep-dive">HA NVA guide</a>.</p>`;
+      html += `<p class="hint" style="margin-top:6px">${pubLbs.length ? "Public: one load-balancing rule per published port, NVAs source-NAT to their internal NIC. " : ""}Internal: Standard SKU with <b>HA Ports</b> + Floating IP; configure each VIP as a loopback on every NVA. <a class="ref" href="${MS}azure/architecture/networking/guide/network-virtual-appliance-high-availability" target="_blank" rel="noopener noreferrer" title="HA NVAs behind Standard Load Balancer, Microsoft Learn">ⓘ</a> 5-tuple session persistence for stateful inspection. Choosing a pattern (HA Ports vs Gateway Load Balancer vs SNAT vs Azure Firewall)? See the <a class="ref" href="${V.repoUrl}/blob/main/docs/highly-available-nvas.md" target="_blank" rel="noopener noreferrer" title="Highly Available NVAs, pattern-selection deep-dive">HA NVA guide</a>.</p>`;
     }
 
     if (plan.nva && plan.nva.tiers.length) {
@@ -957,13 +1008,14 @@
       let rows2 = "";
       plan.nva.tiers.forEach(t => {
         t.groups.forEach((g, gi) => {
-          const pos = t.groups.length > 1 ? (gi === 0 ? "chain entry · " : `chain hop ${gi + 1} · `) : "";
+          const pos = g.role === "inbound" ? "inbound only · " : g.role === "proxy" ? "outside the chain · " : t.nChain > 1 ? `hop ${g.chainIdx} of ${t.nChain} · ` : "";
+          const behind = g.inbound ? `behind ${esc(g.plbName)} (public)` : `behind ${esc(g.ilbName)} (VIP ${g.hop.ip})`;
           const head = g.vmss
-            ? `VMSS Flex · autoscale ${g.scale.min}–${g.scale.max} behind ${esc(g.ilbName)} (VIP ${g.hop.ip})`
-            : `${g.count}× ${g.ha ? `active-active behind ${esc(g.ilbName)} (VIP ${g.hop.ip})` : "single instance · next hop = NIC IP"}`;
+            ? `VMSS Flex · autoscale ${g.scale.min}–${g.scale.max} ${behind}`
+            : `${g.count}× ${g.ha ? `active-active ${behind}` : g.inbound ? `single instance ${behind}` : "single instance · next hop = NIC IP"}`;
           rows2 += `<tr class="row-section"><td colspan="5">${esc(g.display)}, ${esc(t.label)} tier · ${pos}${head}</td></tr>`;
           if (g.vmss) {
-            rows2 += `<tr><td class="mono">${esc(g.vmssName)}</td><td class="mono">dynamic <span class="muted">${g.extSubnet || t.extSubnet}</span></td><td class="mono">dynamic <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">dynamic</td><td class="mono">${g.hop.ip} <span class="muted">via VMSS profile</span></td></tr>`;
+            rows2 += `<tr><td class="mono">${esc(g.vmssName)}</td><td class="mono">${g.extSubnet ? `dynamic <span class="muted">${g.extSubnet}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">dynamic <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">dynamic</td><td class="mono">${g.hop.ip ? `${g.hop.ip} <span class="muted">via VMSS profile</span>` : "-"}</td></tr>`;
           } else {
             rows2 += g.instances.map(x =>
               `<tr><td class="mono">${esc(x.name)}</td><td class="mono">${x.ext ? `${x.ext} <span class="muted">${g.extSubnet || t.extSubnet}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">${x.int} <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">${x.mgmt || "-"}</td><td class="mono">${x.loopbacks.join(", ") || "-"}</td></tr>`).join("");
@@ -1146,6 +1198,8 @@
       tip: sub ? `${label}, ${sub}` : label,
       egress: !!(opts && opts.egress),
       egName: (opts && opts.egName) || "",
+      inbound: !!(opts && opts.inbound),
+      inName: (opts && opts.inName) || "",
     });
 
     if (state.connectivity.expressRoute || state.connectivity.vpn) {
@@ -1154,30 +1208,39 @@
     }
     if (plan.nva.tiers.length) {
       const grpTxt = (g) => g.vmss ? `VMSS ${g.scale.min}–${g.scale.max}` : `${g.count}× ${g.ha ? "HA" : "single"}`;
+      const inb = plan.inbound;
       plan.nva.tiers.forEach(t => {
         const cls = arch === "dual" ? (t.key === "ns" ? "dg-ns" : "dg-ew") : "";
-        // chained firewall renders INLINE at its slot; standalone groups follow after the chain
+        const internet = t.key === "ns" || t.key === "fw";
+        // chained firewall renders INLINE at its slot; groups outside the chain follow after it
         const fwHere = plan.azfw && plan.azfw.chain &&
-          (plan.azfw.chain === "ew" ? t.key === "ew" : (t.key === "ns" || t.key === "fw"));
+          (plan.azfw.chain === "ew" ? t.key === "ew" : internet);
         const chainedG = t.groups.filter(g => !g.standalone);
         const solosG = t.groups.filter(g => g.standalone);
         const seq = chainedG.map(g => ({ azfw: false, g }));
         if (fwHere) seq.splice((plan.azfw.chainPos || 1) - 1, 0, { azfw: true });
+        const numbered = seq.length > 1;             // hops are numbered in the order traffic crosses them
         seq.forEach((item, si) => {
           const last = si === seq.length - 1;
-          const suffix = !last ? " → next hop"
-            : arch === "single" ? ", all inspection"
-            : (t.key === "ns" || t.key === "fw" ? " → Internet" : " → spokes/on-prem");
-          const isEgress = last && (t.key === "ns" || t.key === "fw");
-          const opts = isEgress ? { egress: true, egName: item.azfw ? "Azure Firewall" : item.g.display } : null;
+          const suffix = !last ? ` → hop ${si + 2}`
+            : arch === "single" ? (numbered ? " → Internet / spokes" : ", all inspection")
+            : (internet ? " → Internet" : " → spokes/on-prem");
+          const isEgress = last && internet;
+          const name = item.azfw ? "Azure Firewall" : (item.g.cfg && item.g.cfg.name ? item.g.display : t.label);
+          // the Internet-side hop also receives inbound when no dedicated group does
+          const sharedIn = isEgress && inb && internet && (inb.mode === "shared" || inb.mode === "azfw");
+          const full = item.azfw ? "Azure Firewall" : item.g.display;      // "North-South hop 3", or the typed name
+          const opts = isEgress ? { egress: true, egName: full, inbound: !!sharedIn, inName: full } : null;
+          const num = numbered ? `${si + 1}. ` : "";
           if (item.azfw) {
-            addChip(`${si > 0 ? "↳ " : ""}Azure Firewall (hop ${si + 1})${suffix}`, `private IP ${plan.azfw.ip}`, cls, opts);
+            addChip(`${num}Azure Firewall${suffix}`, `private IP ${plan.azfw.ip}`, cls, opts);
           } else {
             const g = item.g;
-            addChip(`${si > 0 ? "↳ " : ""}${g.display} (${grpTxt(g)})${suffix}`, `${g.hop.label} ${g.hop.ip}`, cls, opts);
+            addChip(`${num}${name} (${grpTxt(g)})${suffix}`, `${g.hop.label} ${g.hop.ip}`, cls, opts);
           }
         });
-        solosG.forEach(g => addChip(`${g.display} (${grpTxt(g)}) · standalone`, `${g.hop.label} ${g.hop.ip}, direct access`, cls));
+        solosG.filter(g => g.inbound).forEach(g => addChip(`${g.display} (${grpTxt(g)})`, `${g.plbName}, public → workloads`, cls, { inbound: true, inName: g.display }));
+        solosG.filter(g => !g.inbound).forEach(g => addChip(`${g.display} (${grpTxt(g)}) · ${internet ? "explicit proxy" : "direct access"}`, `${g.hop.label} ${g.hop.ip}`, cls));
       });
     }
     if (plan.azfw && !plan.azfw.chain) {
@@ -1199,10 +1262,11 @@
     const H = Math.max(300, hubY + hubH + 40, spStart + spokesBlockH + 40);
 
     let inner = "", iy = hubY + 26;
-    let egressY = null, egressName = null;
+    let egressY = null, egressName = null, inboundY = null, inboundName = null;
     chips.forEach(c => {
       const h = chipH(c);
       if (c.egress) { egressY = iy + h / 2; egressName = c.egName; }
+      if (c.inbound && inboundY == null) { inboundY = iy + h / 2; inboundName = c.inName; }
       inner += `<g><title>${esc(c.tip)}</title>
         <rect x="${hubX + 14}" y="${iy}" width="${chipW}" height="${h}" rx="6" class="dg-box ${c.cls}"></rect>
         ${c.cls ? `<circle cx="${hubX + 21}" cy="${iy + h / 2}" r="2.6" class="dgc-${c.cls === "dg-ns" ? "ns" : "ew"}"></circle>` : ""}
@@ -1214,18 +1278,30 @@
 
     /* left column: internet + on-prem */
     const leftW = 156;
-    const netH = 42;
+    const netH = 56;
     // the Internet box aligns with the chain's actual egress element
     const netY = egressY != null ? Math.min(Math.max(20, egressY - netH / 2), H - netH - 20) : 24;
     let opY = Math.max(netY + netH + 28, Math.min(H - 130, hubY + hubH / 2 - 20));
-    const netSub = arch === "none" ? "NAT GW / public IPs" : egressName ? `egress: ${egressName}` : "no egress path";
-    let left = `<g><title>${esc(arch === "none" ? "Internet egress via per-subnet NAT Gateways / public IPs (no central inspection)" : egressName ? `Internet egress leaves the chain at ${egressName}` : "No element currently provides internet egress")}</title>
+    /* outbound and inbound are different paths: name where each one meets the hub */
+    const nOnline = s.onlineSpokes || 0;
+    const outSub = arch === "none" ? "out: NAT GW / public IPs" : egressName ? `out: ${egressName}` : "out: no egress path";
+    const inSub = inboundName ? `in: ${inboundName}` : nOnline ? `in: ${nOnline} Online spoke${nOnline === 1 ? "" : "s"}` : "in: none planned";
+    const inTip = inboundName ? `Internet inbound enters through ${plan.inbound && plan.inbound.lb ? plan.inbound.lb : "the Azure Firewall public IP"} at ${inboundName}`
+      : nOnline ? "Internet inbound enters only through the Application Gateway of each Online spoke, never through the hub"
+      : "No Internet inbound is planned: no public load balancer in the hub and no Online spoke";
+    let left = `<g><title>${esc((arch === "none" ? "Internet egress via per-subnet NAT Gateways / public IPs (no central inspection)" : egressName ? `Internet egress leaves the hub at ${egressName}` : "No element currently provides internet egress") + ". " + inTip)}</title>
       <rect x="24" y="${netY}" width="${leftW}" height="${netH}" rx="8" class="dg-box"></rect>
       <text x="${24 + leftW / 2}" y="${netY + 19}" text-anchor="middle" class="dg-label">Internet</text>
-      <text x="${24 + leftW / 2}" y="${netY + 33}" text-anchor="middle" class="dg-tiny">${esc(fitPx(netSub, leftW - 12, CH_TINY))}</text></g>`;
-    let leftLines = egressY != null
-      ? `<g><title>Internet egress path, exits at ${esc(egressName || "")}</title><path class="dg-line dashed" d="M${24 + leftW} ${netY + netH / 2} H ${hubX}"></path></g>`
-      : "";
+      <text x="${24 + leftW / 2}" y="${netY + 33}" text-anchor="middle" class="dg-tiny">${esc(fitPx(outSub, leftW - 12, CH_TINY))}</text>
+      <text x="${24 + leftW / 2}" y="${netY + 46}" text-anchor="middle" class="dg-tiny">${esc(fitPx(inSub, leftW - 12, CH_TINY))}</text></g>`;
+    const netLine = (y0, y1, cls, tip) => {
+      const x0 = 24 + leftW;
+      return `<g><title>${esc(tip)}</title><path class="dg-line ${cls}" d="M${x0} ${y0} C ${x0 + 30} ${y0}, ${hubX - 30} ${y1}, ${hubX} ${y1}"></path></g>`;
+    };
+    const bothAtOne = egressY != null && inboundY != null && Math.abs(egressY - inboundY) < 1;
+    let leftLines = "";
+    if (egressY != null) leftLines += netLine(netY + netH / 2 - 9, egressY - (bothAtOne ? 5 : 0), "dashed", `Outbound path, exits at ${egressName || ""}`);
+    if (inboundY != null) leftLines += netLine(netY + netH / 2 + 9, inboundY + (bothAtOne ? 5 : 0), "accent", inTip);
     if (s.onpremCount) {
       const opH = 34 + Math.min(plan.onprem.length, 3) * 14 + (plan.onprem.length > 3 ? 14 : 0);
       left += `<rect x="24" y="${opY}" width="${leftW}" height="${opH}" rx="8" class="dg-box"></rect>
@@ -1439,9 +1515,9 @@
     const s = state.security;
     if (!(s.arch === "dual" || s.arch === "single")) return false;
     const tierAdv = (t) => !!t && Array.isArray(t.groups) && (t.groups.length > 1 ||
-      t.groups.some(g => (g.name || "").trim() || g.standalone || (g.names || []).some(x => (x || "").trim())));
+      t.groups.some(g => (g.name || "").trim() || groupRole(g) !== "chain" || (g.names || []).some(x => (x || "").trim())));
     return tierAdv(s.ns) || (s.arch === "dual" && tierAdv(s.ew)) || !!s.azfwAdd || s.azfwReserve === false ||
-      (s.arch === "dual" && !!s.ewSingleArm) || !!s.nvaMgmtOob;
+      (s.arch === "dual" && !!s.ewSingleArm) || !!s.nvaMgmtOob || !!s.nsInbound;
   }
   function syncAdvanced() {
     const inUse = advancedInUse();
