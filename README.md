@@ -54,7 +54,7 @@ AzIP-Ranger/
 ├── .github/workflows/tests.yml   # CI: runs the tests and the version-sync check
 └── docs/
     ├── why-azip-ranger.md                         # Plain-language value companion (start here)
-    ├── azure-landing-zone-ip-plan.md              # IP Plan, reference: addresses, routes, NSGs, limits (v6.4)
+    ├── azure-landing-zone-ip-plan.md              # IP Plan, reference: addresses, routes, NSGs, limits (v6.5)
     ├── azure-landing-zone-ip-plan-rationale.md    # IP Plan, rationale: CAF/ALZ alignment, deviations, guardrails, flows
     ├── azure-landing-zone-ip-plan-runbook.md      # IP Plan, runbook: implementation checklist & troubleshooting
     ├── azure-landing-zone-network-design-guide.md # Design principles & golden rules (v1.3)

@@ -79,7 +79,7 @@
     "4":   ["CAF: plan for IP addressing, spoke sizing", MS + "azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing"],
     "4.3": ["VNet peering, gateway transit & forwarded traffic", MS + "azure/virtual-network/virtual-network-peering-overview"],
     "5":   ["HA NVAs behind Standard Load Balancer", MS + "azure/architecture/networking/guide/network-virtual-appliance-high-availability"],
-    "6":   ["HA NVAs, symmetry, Floating IP, SNAT", MS + "azure/architecture/networking/guide/network-virtual-appliance-high-availability"],
+    "6":   ["HA NVAs, symmetry, SNAT", MS + "azure/architecture/networking/guide/network-virtual-appliance-high-availability"],
     "6.5": ["Azure Firewall SNAT private IP ranges", MS + "azure/firewall/snat-private-range"],
     "7":   ["User-defined routes overview", MS + "azure/virtual-network/virtual-networks-udr-overview"],
     "8":   ["VPN Gateway settings, BGP & route propagation", MS + "azure/vpn-gateway/vpn-gateway-about-vpn-gateway-settings"],
@@ -277,6 +277,12 @@
       setTimeout(() => toast("This design had identity and management services inside the hub. They are now planned in their own VNets: check the new addresses on the IP Plan tab."), 0);
     }
     st.azure.layout = "minimal";
+    // IP Plan 6.5 corrected NSG rules and dropped route entries; no address moved. Say so once
+    // for a design saved before it, because what was exported earlier no longer matches.
+    if (st.azure.rev !== "6.5") {
+      setTimeout(() => toast("IP Plan 6.5 changed NSGs and a few route tables in this design: inspector rules, one NSG per VNet. No address moved. Export again before you deploy."), 0);
+    }
+    st.azure.rev = "6.5";
     const pf = st.platform || {};
     st.platform = { identity: pf.identity !== false && st.services.dc !== false, management: pf.management !== false, security: pf.security === true };
     // IP Plan 6.2: Key Vault endpoints share the platform private-endpoint subnet, and the Backup
@@ -1046,7 +1052,7 @@
       html += tbl(["Load balancer", "Frontend", "Subnet", "Backend Pool", "Purpose"],
         pubLbs.map(l => `<tr><td>${esc(l.name)} <span class="muted">public</span></td><td>${esc(l.frontend)}</td><td>${esc(l.subnet)}</td><td>${esc(l.pool)}</td><td class="muted">${esc(l.purpose)}</td></tr>`).join("") +
         plan.ilbs.map(l => `<tr><td>${esc(l.name)}</td><td class="mono">${l.vip}</td><td>${esc(l.subnet)}</td><td>${esc(l.pool)}</td><td class="muted">${esc(l.purpose)}</td></tr>`).join(""));
-      html += `<p class="hint" style="margin-top:6px">${pubLbs.length ? "Public: one load-balancing rule per published port, NVAs source-NAT to their internal NIC. " : ""}Internal: Standard SKU with <b>HA Ports</b> + Floating IP; configure each VIP as a loopback on every NVA. <a class="ref" href="${MS}azure/architecture/networking/guide/network-virtual-appliance-high-availability" target="_blank" rel="noopener noreferrer" title="HA NVAs behind Standard Load Balancer, Microsoft Learn">ⓘ</a> 5-tuple session persistence for stateful inspection. Choosing a pattern (HA Ports vs Gateway Load Balancer vs SNAT vs Azure Firewall)? See the <a class="ref" href="${V.repoUrl}/blob/main/docs/highly-available-nvas.md" target="_blank" rel="noopener noreferrer" title="Highly Available NVAs, pattern-selection deep-dive">HA NVA guide</a>.</p>`;
+      html += `<p class="hint" style="margin-top:6px">${pubLbs.length ? "Public: one load-balancing rule per published port, NVAs source-NAT to their internal NIC. " : ""}Internal: Standard SKU with <b>HA ports</b>. Floating IP stays off: traffic is routed through the load balancer, not addressed to it, so an NVA needs no loopback address. Turn it on only where the vendor's design asks for it. <a class="ref" href="${MS}azure/architecture/networking/guide/network-virtual-appliance-high-availability" target="_blank" rel="noopener noreferrer" title="HA NVAs behind Standard Load Balancer, Microsoft Learn">ⓘ</a> 5-tuple session persistence for stateful inspection. Choosing a pattern (HA Ports vs Gateway Load Balancer vs SNAT vs Azure Firewall)? See the <a class="ref" href="${V.repoUrl}/blob/main/docs/highly-available-nvas.md" target="_blank" rel="noopener noreferrer" title="Highly Available NVAs, pattern-selection deep-dive">HA NVA guide</a>.</p>`;
     }
 
     if (plan.nva && plan.nva.tiers.length) {
@@ -1062,16 +1068,16 @@
           const head = g.vmss
             ? `VMSS Flex · autoscale ${g.scale.min}–${g.scale.max} ${behind}`
             : `${g.count}× ${g.ha ? `active-active ${behind}` : g.plbName ? `single instance ${behind}` : "single instance · next hop = NIC IP"}`;
-          rows2 += `<tr class="row-section"><td colspan="5">${esc(g.display)}, ${esc(t.label)} tier · ${pos}${head}</td></tr>`;
+          rows2 += `<tr class="row-section"><td colspan="4">${esc(g.display)}, ${esc(t.label)} tier · ${pos}${head}</td></tr>`;
           if (g.vmss) {
-            rows2 += `<tr><td class="mono">${esc(g.vmssName)}</td><td class="mono">${g.extSubnet ? `dynamic <span class="muted">${g.extSubnet}${g.extIdle ? " · idle" : ""}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">dynamic <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">dynamic${t.mgmtSubnet ? ` <span class="muted">${t.mgmtSubnet}</span>` : ""}</td><td class="mono">${g.hop.ip ? `${g.hop.ip} <span class="muted">via VMSS profile</span>` : "-"}</td></tr>`;
+            rows2 += `<tr><td class="mono">${esc(g.vmssName)}</td><td class="mono">${g.extSubnet ? `dynamic <span class="muted">${g.extSubnet}${g.extIdle ? " · idle" : ""}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">dynamic <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">dynamic${t.mgmtSubnet ? ` <span class="muted">${t.mgmtSubnet}</span>` : ""}</td></tr>`;
           } else {
             rows2 += g.instances.map(x =>
-              `<tr><td class="mono">${esc(x.name)}</td><td class="mono">${x.ext ? `${x.ext} <span class="muted">${g.extSubnet || t.extSubnet}${g.extIdle ? " · idle" : ""}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">${x.int} <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">${x.mgmt ? `${x.mgmt} <span class="muted">${t.mgmtSubnet || ""}</span>` : "-"}</td><td class="mono">${x.loopbacks.join(", ") || "-"}</td></tr>`).join("");
+              `<tr><td class="mono">${esc(x.name)}</td><td class="mono">${x.ext ? `${x.ext} <span class="muted">${g.extSubnet || t.extSubnet}${g.extIdle ? " · idle" : ""}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">${x.int} <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">${x.mgmt ? `${x.mgmt} <span class="muted">${t.mgmtSubnet || ""}</span>` : "-"}</td></tr>`).join("");
           }
         });
       });
-      html += tbl(["NVA", "External NIC", "Internal NIC", "Mgmt NIC", "Loopback VIP (Section 6.4)"], rows2);
+      html += tbl(["NVA", "External NIC", "Internal NIC", "Mgmt NIC"], rows2);
       html += `<p class="hint" style="margin-top:6px">VM tiers get static NIC IPs from the first usable host (.4, .5, .6…). VMSS tiers receive dynamic NICs from the same subnets, the ILB VIP is the only stable address, so routing never changes on scale events.</p>`;
     }
     $("#hub-plan").innerHTML = html;
