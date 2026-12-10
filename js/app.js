@@ -40,7 +40,7 @@
   const V = window.LZ_VERSION || {
     app: "", ipPlan: "", designGuide: "", badge: "",
     repoUrl: "https://github.com/sarmadjari/AzIP-Ranger",
-    siteUrl: "https://sarmadjari.github.io/AzIP-Ranger/",
+    siteUrl: "https://azip.sarmad.no/",
   };
   function applyVersion() {
     const badge = document.querySelector("#ver-badge");

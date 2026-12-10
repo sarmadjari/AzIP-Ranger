@@ -26,7 +26,7 @@
     ipPlan:      "5.4",    // docs/azure-landing-zone-ip-plan*.md (reference, rationale, runbook)
     designGuide: "1.3",    // docs/azure-landing-zone-network-design-guide.md
     repoUrl:     "https://github.com/sarmadjari/AzIP-Ranger",
-    siteUrl:     "https://sarmadjari.github.io/AzIP-Ranger/",
+    siteUrl:     "https://azip.sarmad.no/",
   };
 
   /* derived, read-only convenience strings */
