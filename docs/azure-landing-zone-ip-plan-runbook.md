@@ -1,7 +1,7 @@
 # Azure Landing Zone IP Plan – Implementation & Troubleshooting Runbook
 
 ## Document Control
-- **Version:** 5.5
+- **Version:** 6.0
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -43,6 +43,12 @@ The IP Plan is **one specification published as three files**. Section numbers a
 - [ ] **Verify** RT-GatewaySubnet has BGP propagation **enabled** and does NOT contain a `0.0.0.0/0` route
 - [ ] Deploy Azure Bastion with NSG-Bastion (Section 9.1), confirm the protocol split: `Any` for `AllowBastionHostCommunication`, `AllowSshRdpOutbound`, `AllowBastionCommunication`, `AllowHttpOutbound`; `Tcp` for the remaining 4 (per the MS summary table; see Section 9.1 validation notes on the doc's internal conflict)
 - [ ] Deploy Azure Private DNS Resolver with inbound and outbound endpoints
+- [ ] **6.0 layout** (Section 3.4), instead of the three-prefix hub above:
+  - [ ] Create the Hub VNet with **one** prefix, `10.0.0.0/19`; DNS subnets at `10.0.1.64/28` and `10.0.1.80/28`, **without a route table**
+  - [ ] Create `vnet-identity-<region>` (`10.1.0.0/24`) and `vnet-management-<region>` (`10.1.2.0/23`) with the subnets of Section 3.4.1
+  - [ ] Peer each platform VNet to the hub with the spoke flags (Section 4.3); do **not** peer them to spokes or to each other
+  - [ ] Associate `rt-identity-<region>` and `rt-management-<region>` (Section 3.4.2); add each platform VNet's exact prefix to `RT-GatewaySubnet`
+  - [ ] Set every VNet's DNS server, and every on-premises conditional forwarder, to `10.0.1.68`
 
 ### Phase 2: Security Infrastructure
 - [ ] Deploy North-South NVAs (active-active) with 2 NICs each
@@ -118,6 +124,7 @@ The IP Plan is **one specification published as three files**. Section numbers a
 - [ ] **Verify** no routing loops on NVA subnets
 - [ ] Test DNS resolution from spokes to Azure Private DNS Zones
 - [ ] Test DNS forwarding to on-premises DNS servers
+- [ ] **6.0 layout**: effective routes on a spoke NIC show **no user route for a hub prefix**; a spoke reaches a domain controller through the East-West hop in both directions; DNS resolves from a spoke and from on-premises without a firewall rule (Section 3.4.2)
 
 ---
 

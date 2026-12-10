@@ -215,6 +215,9 @@ html:not([data-theme="dark"]) .icon-moon { display: block; }
 }
 .card-body { padding: 13px 14px; display: flex; flex-direction: column; gap: 11px; }
 .card-body.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 10px; }
+#card-services .card-body + .card-body { padding-top: 0; }
+.svc-grp { grid-column: 1 / -1; margin: 8px 0 0; font-size: 12px; font-weight: 600; color: var(--fg-muted); }
+.svc-grp:first-child { margin-top: 0; }
 
 .field { display: flex; flex-direction: column; gap: 5px; }
 .field label, .label { font-size: 12px; font-weight: 600; color: var(--fg-muted); }
@@ -581,6 +584,7 @@ details.block .block-body > .hint { margin: 8px 0; }
 .diagram-wrap svg { display: block; min-width: 660px; width: 100%; height: auto; }
 .dg-box { fill: var(--bg-subtle); stroke: var(--border-strong); rx: 8; }
 .dg-hub { fill: var(--accent-soft); stroke: var(--accent); }
+.dg-box.dg-plat { fill: var(--accent-soft); stroke: var(--accent); }
 .dg-label { font-family: var(--font-sans); font-size: 11px; font-weight: 600; fill: var(--fg); }
 .dg-sub { font-family: var(--font-mono); font-size: 9.5px; fill: var(--fg-muted); }
 .dg-tiny { font-family: var(--font-sans); font-size: 9px; fill: var(--fg-subtle); }

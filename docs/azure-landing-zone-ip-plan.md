@@ -1,7 +1,7 @@
 # Azure Landing Zone – IP Addressing Scheme & Network Security Design
 
 ## Document Control
-- **Version:** 5.5
+- **Version:** 6.0
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -60,8 +60,8 @@ Kept in the companion file **[IP Plan: rationale & governance](azure-landing-zon
 |-------|------|---------|
 | Master | `10.0.0.0/12` | All Azure Landing Zone networks, capacity for **exactly two regional /13s** |
 | **Region 1** | `10.0.0.0/13` | Primary region (this document) |
-| ├─ Platform Landing Zone | `10.0.0.0/16` | Hub VNet sections, shared services, management (Section 3) |
-| ├─ Reserved, Platform growth | `10.1.0.0/16`, `10.2.0.0/15` | Held contiguous with the Platform /16 so platform expansion (second hub VNet, Identity VNet per Section 1.2.2, or hub address-space additions) summarises as `10.0.0.0/14` without renumbering. Do not assign to spokes. |
+| ├─ Platform Landing Zone | `10.0.0.0/16` | Hub VNet sections, shared services, management (Section 3) **6.0 layout**: the hub is connectivity only and declares one `/19` (Section 3.4). |
+| ├─ Reserved, Platform growth | `10.1.0.0/16`, `10.2.0.0/15` | Held contiguous with the Platform /16 so platform expansion (second hub VNet, Identity VNet per Section 1.2.2, or hub address-space additions) summarises as `10.0.0.0/14` without renumbering. Do not assign to spokes. **6.0 layout**: `10.1.0.0/16` holds the platform VNets, identity `10.1.0.0/24` and management `10.1.2.0/23` (Section 3.4); `10.2.0.0/15` stays reserved. |
 | └─ Application Landing Zones | `10.4.0.0/14` | Spoke pools by size, Medium/Large and Small (Section 4) |
 | **Region 2 (reserved)** | `10.8.0.0/13` | Secondary region, deploy with the **identical internal template** (Platform `10.8.0.0/16`, growth `10.9.0.0/16` + `10.10.0.0/15`, spokes `10.12.0.0/14`). |
 | Region 3+ | *(new block required)* | The /12 is fully consumed by two regions. Allocate the next region from a **new, non-overlapping** RFC 1918 block (e.g., `10.16.0.0/12`) reserved in IPAM (Section 4.4) before any Region-3 work begins. |
@@ -87,6 +87,8 @@ This design is **IPv4-only by decision**, re-evaluated per workload: the platfor
 ---
 
 ## 3. Platform Landing Zone (`10.0.0.0/16` allocation)
+
+> **Two layouts**: Sections 3.0 to 3.3 describe the **5.x layout**, where identity, shared services and management are subnets of the hub. From IP Plan 6.0 the default is the **connectivity-only hub**, with an identity VNet and a management VNet beside it, one per CAF platform subscription: see **Section 3.4**. Both are supported; a design saved before 6.0 stays in the 5.x layout.
 
 ### 3.0 Hub VNet address space
 
@@ -182,6 +184,122 @@ Both DNS Resolver subnets are associated with `RT-Platform-Workloads` (Section 7
 | Subnet-AzureAutomation | `10.0.64.0/24` | 251 | Automation accounts | RT-Management | NSG-Management |
 | Subnet-BackupVault | `10.0.65.0/24` | 251 | Recovery Services | RT-Management | NSG-Management |
 | Subnet-UpdateManagement | `10.0.66.0/24` | 251 | Update Management | RT-Management | NSG-Management |
+
+### 3.4 Layout 6.0: connectivity-only hub and platform VNets
+
+> **Two layouts, one plan.** From IP Plan 6.0 the default layout keeps the hub for connectivity and gives identity and management their own VNets. Sections 3.1 to 3.3, and the hub addresses used as examples in Sections 5 to 13, describe the **5.x layout** (services inside the hub). It stays supported and selectable in AzIP-Ranger ("The hub (5.x)"), and a design saved before 6.0 opens in it, so nothing that is deployed moves. Where the two differ, this section governs the 6.0 layout.
+
+**Why**: Microsoft's hub-and-spoke guidance keeps workloads out of the hub, which hosts shared network infrastructure only: firewall, gateways, Bastion and DNS ([hub-and-spoke topology](https://learn.microsoft.com/en-us/azure/networking/design-guide/hub-spoke#how-it-works)). The Azure landing zone identity design area places domain controllers in the identity subscription's own virtual network ([identity and access for landing zones](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/landing-zone/design-area/identity-access-landing-zones)). In the 5.x layout the hub-hosted services forced every spoke to route the hub prefixes through the inspector, which in turn needed exemptions for Bastion, for each inspector subnet and for the firewall subnet (deviations D-2 and D-3, Section 1.2.4).
+
+**How it maps to the CAF platform landing zone.** CAF gives each platform function its own subscription, and a VNet cannot span subscriptions, so every part that needs addresses gets its own VNet:
+
+| CAF platform subscription | VNet in this plan | Holds |
+|---|---|---|
+| Connectivity | `vnet-hub-<region>` | Gateways, firewall or NVA tiers, Bastion, DNS resolver |
+| Identity | `vnet-identity-<region>` | Domain controllers |
+| Management | `vnet-management-<region>` | Monitoring, automation, backup, update management, jump servers, Key Vault and other platform private endpoints |
+| Security | none | Microsoft Sentinel and Defender for Cloud need no address space. If a security tool ever needs a VNet, vend it from the platform block |
+
+Application landing zones (Corp, Online) and Sandbox are the spoke types of Section 22.1.2. Services that are shared between applications, rather than run by the platform team, belong in a Corp spoke of their own, not in a platform VNet. AzIP-Ranger lists every part and its VNet under **IP Plan → Landing zone VNets**.
+
+#### 3.4.1 Address plan
+
+| VNet | Address space | Holds |
+|---|---|---|
+| `vnet-hub-<region>` | `10.0.0.0/19` (one prefix, was three) | Gateways, firewall or NVA tiers, Bastion, DNS resolver endpoints, Route Server |
+| `vnet-identity-<region>` | `10.1.0.0/24` | Domain controllers |
+| `vnet-management-<region>` | `10.1.2.0/23` | Monitoring, Key Vault endpoints, jump servers, automation, backup, update management, shared private endpoints |
+
+The platform VNets come out of `10.1.0.0/16`, the block Section 2 held for platform growth; `10.2.0.0/15` stays reserved. `10.1.1.0/24` is left free so the identity VNet can grow to a `/23`.
+
+**Hub, against Section 3.1**: every connectivity anchor keeps its address: `GatewaySubnet 10.0.0.0/26`, Bastion `10.0.1.0/26`, the NVA subnets `10.0.2.0/24` to `10.0.5.0/24`, NVA management `10.0.7.0/24`, and the VIPs `10.0.3.100` and `10.0.5.100`. What changes:
+
+| Subnet | 5.x | 6.0 |
+|---|---|---|
+| Subnet-DNS-Inbound | `10.0.32.0/28`, endpoint `10.0.32.4` | `10.0.1.64/28`, endpoint **`10.0.1.68`** |
+| Subnet-DNS-Outbound | `10.0.32.16/28`, endpoint `10.0.32.20` | `10.0.1.80/28`, endpoint `10.0.1.84` |
+| Subnet-PrivateEndpoints-Hub | `10.0.8.0/24` | Removed: platform private endpoints move to `vnet-management` |
+| Chain-segment subnets (Section 19) | From `10.0.9.0/24` | From `10.0.8.0/24` |
+
+The DNS subnets take the gap after Bastion, so their address never depends on how many chain subnets exist.
+
+**`vnet-identity-<region>` (`10.1.0.0/24`)**
+
+| Subnet | CIDR | Usable IPs | Purpose | Route Table | NSG |
+|--------|------|------------|---------|-------------|-----|
+| Subnet-DomainControllers | `10.1.0.0/26` | 59 | AD Domain Controllers | RT-Platform-Identity | NSG-SharedServices |
+| *(free)* | `10.1.0.64/26` to `10.1.0.192/26` | - | Identity growth | - | - |
+
+**`vnet-management-<region>` (`10.1.2.0/23`)**
+
+| Subnet | CIDR | Usable IPs | Purpose | Route Table | NSG |
+|--------|------|------------|---------|-------------|-----|
+| Subnet-PrivateEndpoints-Platform | `10.1.2.0/25` | 123 | Platform private endpoints | None (PE return traffic bypasses UDRs) | NSG-PrivateEndpoints |
+| Subnet-Monitoring | `10.1.2.128/26` | 59 | Log Analytics / monitoring | RT-Platform-Management | NSG-SharedServices |
+| Subnet-KeyVault | `10.1.2.192/26` | 59 | Key Vault private endpoints | RT-Platform-Management | NSG-SharedServices |
+| Subnet-JumpServers | `10.1.3.0/26` | 59 | Jump / admin servers | RT-Platform-Management | NSG-JumpServers |
+| Subnet-AzureAutomation | `10.1.3.64/27` | 27 | Automation accounts | RT-Platform-Management | NSG-Management |
+| Subnet-BackupVault | `10.1.3.96/27` | 27 | Recovery Services | RT-Platform-Management | NSG-Management |
+| Subnet-UpdateManagement | `10.1.3.128/27` | 27 | Update Management | RT-Platform-Management | NSG-Management |
+| *(free)* | `10.1.3.160` to `10.1.3.255` | - | Growth | - | - |
+
+> **Right-sized on purpose** (CAF: do not create large VNets): `/26` and `/27` instead of the 5.x `/24` per service. Subnets are placed largest first, so there is no padding, and in the reference layout a subnet keeps its address whether or not its service is enabled. A platform VNet with no enabled service is not created; its block stays reserved. Auto mode packs the platform VNets directly after the hub and sizes each to its active subnets.
+
+#### 3.4.2 Routing
+
+Platform VNets are peered to the hub with the same flags as a spoke (Section 4.3) and **never** to spokes or to each other.
+
+| Route table | 5.x | 6.0 |
+|---|---|---|
+| `RT-Spoke-Workloads` | Internet, three hub `/19`s, hub plan `/16`, other spokes, on-premises, `To-Bastion-Direct`, one `To-NVA-Internal-Direct` per inspector subnet, `To-AzureFirewall-Direct` | **Internet, one route per platform VNet, other spokes, on-premises** |
+| `RT-GatewaySubnet` | One route per spoke, the Shared Services and Management blocks, `To-NVA-Mgmt` | One route per spoke **and per platform VNet**, `To-NVA-Mgmt` |
+| Platform workloads | `RT-Platform-Workloads` and `RT-Management` on hub subnets: one exact route per spoke | **`RT-Platform-Identity`, `RT-Platform-Management`**: Internet, the other platform VNet, the spoke pools as summaries, on-premises, plus `To-NVA-Mgmt` where the jump servers live |
+| DNS resolver subnets | `RT-Platform-Workloads` | **No route table** |
+| Other hub-side tables (Sections 7.2 to 7.7, 19, 20) | One exact route per spoke | Same, plus one per platform VNet |
+
+`RT-Spoke-Workloads` in the 6.0 reference:
+
+| Route Name | Address Prefix | Next Hop Type | Next Hop Address |
+|------------|----------------|---------------|------------------|
+| To-Internet | `0.0.0.0/0` | Virtual Appliance | `10.0.3.100` |
+| To-identity-`<region>` | `10.1.0.0/24` | Virtual Appliance | `10.0.5.100` |
+| To-management-`<region>` | `10.1.2.0/23` | Virtual Appliance | `10.0.5.100` |
+| To-OtherSpokes | `10.4.0.0/14` | Virtual Appliance | `10.0.5.100` |
+| To-OnPremises | `<on-prem-supernet>` | Virtual Appliance | `10.0.5.100` |
+
+**Why no route points at the hub**: nothing in the hub is a workload any more. Spokes reach the DNS endpoints, Bastion reaches spoke VMs, and inspector instances exchange SNAT and DNAT returns with spokes over the peering system route in both directions, so those flows are symmetric without help. The 5.x exemptions existed only because the hub-prefix routes captured the replies.
+
+**Why platform VNets use summaries and hub-side tables do not**: a platform VNet has no peering with the spokes, so no system route competes with `10.4.0.0/14`. The hub is peered with every spoke and every platform VNet, so there the UDR must carry the exact prefix to override the peering route (Section 7.0).
+
+**Symmetry (the Section 6.7 invariant)**:
+
+| Flow | Forward leg | Return leg |
+|---|---|---|
+| Spoke ↔ platform VNet | Spoke table → East-West hop | Platform table `To-Spokes` → same hop |
+| On-premises ↔ platform VNet | `RT-GatewaySubnet`, exact VNet route → East-West hop | Platform table `To-OnPremises` → same hop |
+| Identity ↔ management | Platform table → East-West hop | Platform table → same hop |
+| Jump servers ↔ NVA management | `RT-Platform-Management` `To-NVA-Mgmt` → East-West hop | `RT-NVA-Mgmt`, exact VNet route → same hop |
+| Any client ↔ DNS endpoint | Peering or gateway system route | System route |
+
+> **DNS is not inspected in 6.0.** The resolver subnets carry no route table, so queries from spokes, platform VNets and on-premises reach `10.0.1.68` directly and the answers return the same way. The endpoints accept DNS only; inspecting that traffic was what required hub routes in every spoke. The firewall allow rules of Section 3.2.2 are not needed in this layout. ExpressRoute FastPath must still stay off (Section 3.2.1).
+
+> **No central inspection**: without a firewall or NVA nothing forwards between VNets, and peering is not transitive, so spokes cannot reach the platform VNets through the hub. Peer each spoke with the platform VNets it uses, add an inspection tier, or use the 5.x layout. AzIP-Ranger raises a warning.
+
+#### 3.4.3 Security rules
+
+| NSG | Change in 6.0 |
+|---|---|
+| NSG-SharedServices, NSG-JumpServers, NSG-Management | Same rules, destinations at the new addresses. NSG-Management sources are the declared prefixes of the hub and the platform VNets |
+| NSG-PrivateEndpoints | Rule 120 (on-premises, direct) is dropped: the platform private-endpoint subnet is in a peered VNet, so on-premises arrives post-SNAT through rule 100 like every other remote client. It is kept only when there is no inspector |
+| Inspector NSGs (Sections 9.2 to 9.5) | `AllowFromSharedServices` names the platform VNets |
+| NSG-NVA-Mgmt | The jump-server source is `10.1.3.0/26` |
+
+The East-West inspector must SNAT toward the private-endpoint subnets at their new addresses, `10.1.2.0/25` and `10.1.2.192/26` (Section 6.5).
+
+#### 3.4.4 Limits, and moving from 5.x
+
+- **Hub peerings**: one more per platform VNet, two in the reference. **ExpressRoute prefixes**: the hub advertises 1 prefix instead of 3, plus one per platform VNet, so the total is unchanged (Section 15.4).
+- Moving a deployed 5.x hub to 6.0 is a **migration, not an edit**: domain controllers, jump servers and private endpoints get new addresses, the DNS endpoint moves to `10.0.1.68` (every VNet's DNS setting and every on-premises conditional forwarder changes), and the spoke route tables are replaced. Plan it per service. The 5.x layout is not deprecated for existing deployments.
 
 ---
 
@@ -1180,6 +1298,7 @@ All selectable values live in `js/config.js` (`AZIP_CONFIG`): Azure regions, env
 4. **Region-2 reservation** (`10.8.0.0/13` in the reference plan): an equal-sized block kept unallocated so a second region can deploy the identical template later without renumbering, purely an IP-plan reservation, nothing is created in Azure (CAF: plan per region, non-overlapping).
 5. **Locked spokes** keep their stored range through every rebuild; unlocked spokes are re-packed around them, and an unusable lock is an error, never a silent move (Section 22.1.1).
 6. **Sandbox VNets** are never peered, never routed and never counted: no route table, NSG source, peering or capacity figure mentions them (Section 22.1.2). **Online spokes** add an Application Gateway subnet with its own route table and NSG.
+7. **Hub layout** is part of the saved design. A design saved before 6.0 has none and opens in the 5.x layout; the tool never switches layout on its own, because that would move deployed addresses (Section 3.4).
 
 ---
 
@@ -1238,6 +1357,8 @@ All selectable values live in `js/config.js` (`AZIP_CONFIG`): Azure regions, env
 | **CAF resource naming** | https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/resource-naming |
 | **CAF resource abbreviations** | https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/resource-abbreviations |
 | **Application Gateway infrastructure configuration (subnet size, NSG, UDR rules)** | https://learn.microsoft.com/en-us/azure/application-gateway/configuration-infrastructure |
+| **Hub-and-spoke topology (what belongs in the hub)** | https://learn.microsoft.com/en-us/azure/networking/design-guide/hub-spoke |
+| **Identity and access management for landing zones** | https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/landing-zone/design-area/identity-access-landing-zones |
 | **Azure subscription & service limits** | https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/azure-subscription-service-limits |
 | **Azure Firewall hub-and-spoke routing (hub workloads, hub-prefix UDR pitfalls)** | https://learn.microsoft.com/en-us/azure/firewall/firewall-multi-hub-spoke |
 | **Virtual Network FAQ (usable address ranges, RFC 6598)** | https://learn.microsoft.com/en-us/azure/virtual-network/virtual-networks-faq |
