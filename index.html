@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#0a0a0a">
 <title>AzIP-Ranger · Azure Landing Zone Network Designer</title>
 <link rel="icon" href="data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'&gt;&lt;rect width='100' height='100' rx='20' fill='%230078d4'/&gt;&lt;circle cx='50' cy='32' r='12' fill='white'/&gt;&lt;circle cx='26' cy='70' r='10' fill='white' opacity='.85'/&gt;&lt;circle cx='74' cy='70' r='10' fill='white' opacity='.85'/&gt;&lt;path d='M50 44v10M50 54L26 60M50 54l24 6' stroke='white' stroke-width='4' fill='none'/&gt;&lt;/svg&gt;">
-<link rel="stylesheet" href="css/styles.css?v=2.9.0">
+<link rel="stylesheet" href="css/styles.css?v=2.10.0">
 </head>
 <body>
 <a class="skip-link" href="#results">Skip to results</a>
@@ -47,180 +47,227 @@
 
 <input type="file" id="file-load" accept=".json,application/json" hidden aria-hidden="true">
 
-<main class="layout">
+<main class="layout" id="layout" data-view="config">
 
-  <!-- ════════════════ CONFIG PANEL ════════════════ -->
-  <aside class="config" aria-label="Network configuration">
+  <!-- ════════════════ INPUTS · three steps ════════════════ -->
+  <aside class="config" id="config" aria-label="Network configuration">
 
-    <!-- 1 · Azure address space -->
-    <section class="card" id="card-azure">
-      <header class="card-head">
-        <span class="card-step">1</span>
-        <h2>Azure Address Space</h2>
-      </header>
-      <div class="card-body">
-        <div class="field">
-          <label for="az-cidr">Azure supernet (CIDR)</label>
-          <input id="az-cidr" class="mono" type="text" inputmode="text" autocomplete="off" spellcheck="false" placeholder="10.0.0.0/12…" value="10.0.0.0/12">
-          <p class="hint" id="az-cidr-hint"></p>
-        </div>
-        <div class="field">
-          <label for="az-region">Azure region <small>(drives the naming convention)</small></label>
-          <input id="az-region" class="mono" type="text" list="region-list" autocomplete="off" spellcheck="false" placeholder="westeurope…" value="westeurope">
-          <datalist id="region-list"></datalist>
-          <p class="hint">CAF names everywhere: <code>vnet-&lt;spoke&gt;-&lt;env&gt;-&lt;region&gt;</code>, <code>snet-</code>, <code>nsg-</code>, <code>rt-</code>… Lists live in <code>config.js</code>.</p>
-        </div>
-        <div class="field">
-          <span class="label">Layout mode</span>
-          <div class="seg" role="radiogroup" aria-label="Layout mode">
-            <label class="seg-opt"><input type="radio" name="az-mode" value="reference" checked><span data-ver-tpl="v{ipPlan} Reference">v5.3 Reference</span></label>
-            <label class="seg-opt"><input type="radio" name="az-mode" value="auto"><span>Auto right-size</span></label>
-          </div>
-          <p class="hint" id="mode-hint">Reference = the documented /13-per-region template. Auto = packs only what you enable into the smallest aligned blocks.</p>
-        </div>
-        <label class="check" id="row-region2">
-          <input type="checkbox" id="az-region2" checked>
-          <span>Keep room for a 2nd Azure region later (<code id="region2-cidr">—</code>) <a class="ref" href="https://learn.microsoft.com/azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing" target="_blank" rel="noopener noreferrer" title="Sets aside an equal-sized, untouched block of IP space so a second Azure region can be added later with the exact same layout — no renumbering, no overlaps. Nothing is deployed; the space is simply kept free in the plan (CAF: plan per region, non-overlapping).">ⓘ</a></span>
-        </label>
-        <label class="check" id="row-headroom">
-          <input type="checkbox" id="az-headroom" checked>
-          <span>Reserve growth headroom in spoke pools (≈2×)</span>
-        </label>
-      </div>
-    </section>
+    <!-- ── STEP 1 · Network ── -->
+    <section class="step open" id="step-network" data-step="network">
+      <h2 class="step-h">
+        <button class="step-head" type="button" id="step-network-head" aria-expanded="true" aria-controls="step-network-body">
+          <span class="step-num" aria-hidden="true">1</span>
+          <span class="step-title">Network</span>
+          <span class="step-sum" id="sum-network"></span>
+          <svg class="chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </h2>
+      <div class="step-body" id="step-network-body" role="region" aria-labelledby="step-network-head">
 
-    <!-- 2 · On-premises networks -->
-    <section class="card" id="card-onprem">
-      <header class="card-head">
-        <span class="card-step">2</span>
-        <h2>On-Premises Networks</h2>
-        <button id="btn-add-onprem" class="btn small" type="button">+ Add</button>
-      </header>
-      <div class="card-body">
-        <p class="hint">Each prefix is validated for overlap and auto-filled into every <code>To-OnPremises</code> route and NSG source — no <code>&lt;on-prem-supernet&gt;</code> placeholders.</p>
-        <div id="onprem-list" class="stack"></div>
-        <p class="hint subtle" id="onprem-empty">No on-prem networks — design will be Azure-only (no hybrid routes).</p>
-      </div>
-    </section>
-
-    <!-- 3 · Hybrid connectivity -->
-    <section class="card" id="card-conn">
-      <header class="card-head">
-        <span class="card-step">3</span>
-        <h2>Hybrid Connectivity</h2>
-      </header>
-      <div class="card-body">
-        <p class="hint subtle" id="conn-gate-hint" hidden>Add an on-premises network first — gateways need a remote site to connect to.</p>
-        <label class="check"><input type="checkbox" id="conn-er" checked><span>ExpressRoute gateway <small>(ErGw2AZ+, FastPath off)</small></span></label>
-        <label class="check"><input type="checkbox" id="conn-vpn" checked><span>VPN gateway <small>(VpnGw2AZ+, backup path)</small></span></label>
-        <label class="check"><input type="checkbox" id="conn-rs"><span>Azure Route Server <small>(dynamic NVA route exchange)</small></span></label>
-      </div>
-    </section>
-
-    <!-- 4 · Security architecture -->
-    <section class="card" id="card-security">
-      <header class="card-head">
-        <span class="card-step">4</span>
-        <h2>Inspection &amp; Firewalls</h2>
-      </header>
-      <div class="card-body">
-        <div class="arch-grid" role="radiogroup" aria-label="Security architecture">
-          <label class="arch-opt"><input type="radio" name="sec-arch" value="dual" checked>
-            <span class="arch-title">Dual-tier NVA</span>
-            <span class="arch-desc" data-ver-tpl="v{ipPlan} reference — North-South + East-West tiers">v5.3 reference — North-South + East-West tiers</span>
-          </label>
-          <label class="arch-opt"><input type="radio" name="sec-arch" value="single">
-            <span class="arch-title">Single-tier NVA</span>
-            <span class="arch-desc">One NVA tier inspects N-S and E-W</span>
-          </label>
-          <label class="arch-opt"><input type="radio" name="sec-arch" value="azfw">
-            <span class="arch-title">Azure Firewall only</span>
-            <span class="arch-desc">Native PaaS — Premium, zone-redundant</span>
-          </label>
-          <label class="arch-opt"><input type="radio" name="sec-arch" value="none">
-            <span class="arch-title">No central inspection</span>
-            <span class="arch-desc">System routing only — NSGs are the control</span>
-          </label>
-        </div>
-
-        <div id="nva-config" class="stack">
-          <div class="tier-row" id="tier-ns">
-            <div class="tier-head">
-              <span class="label" id="tier-ns-label">North-South tier</span>
-              <span class="pill ok" id="ns-badge">HA (ILB)</span>
-              <button id="ns-add-group" class="btn small" type="button">+ Group</button>
+        <section class="card" id="card-azure">
+          <header class="card-head"><h3>Azure address space</h3></header>
+          <div class="card-body">
+            <div class="field">
+              <label for="az-cidr">Azure supernet (CIDR)</label>
+              <input id="az-cidr" class="mono" type="text" inputmode="text" autocomplete="off" spellcheck="false" placeholder="10.0.0.0/12…" value="10.0.0.0/12" aria-describedby="az-cidr-hint">
+              <p class="hint" id="az-cidr-hint"></p>
             </div>
-            <div id="ns-groups" class="stack"></div>
-          </div>
-          <div class="tier-row" id="tier-ew">
-            <div class="tier-head">
-              <span class="label" id="tier-ew-label">East-West tier</span>
-              <span class="pill ok" id="ew-badge">HA (ILB)</span>
-              <button id="ew-add-group" class="btn small" type="button">+ Group</button>
+            <div class="field">
+              <label for="az-region">Azure region</label>
+              <input id="az-region" class="mono" type="text" list="region-list" autocomplete="off" spellcheck="false" placeholder="westeurope…" value="westeurope">
+              <datalist id="region-list"></datalist>
+              <p class="hint">Used in every generated name: <code>vnet-&lt;spoke&gt;-&lt;env&gt;-&lt;region&gt;</code></p>
             </div>
-            <div id="ew-groups" class="stack"></div>
-          </div>
-          <p class="hint">Each tier holds an <b>ordered chain of NVA groups</b>: route tables send traffic to the <b>entry</b> group's VIP (.100); every further chained group gets its own /24 subnet (VIP .100 there) and the previous hop's route table forwards to it. Each group SNATs to its forwarding NIC, so every chain segment stays flow-symmetric. Standalone groups share the entry subnet on the VIP ladder (.101+). <b>VMs:</b> 1 = single instance (NIC next hop — SPOF), 2–3 = active-active behind the group ILB, each NVA individually nameable. <b>VMSS:</b> autoscale min–max, dynamic instance IPs, the VIP is the anchor. Reorder with ↑↓. Full inventory + chain contract in the IP Plan tab.</p>
-
-          <div class="tier-row" id="azfw-add-block" hidden>
-            <label class="check"><input type="checkbox" id="azfw-add"><span><b>Add Azure Firewall</b> to the <span id="azfw-add-arch">dual</span>-tier design <small>(chained inspection — the NVA tier(s) stay)</small></span></label>
-            <div class="tier-head" id="azfw-tier-row" hidden>
-              <span class="label" id="azfw-tier-label">Chain it into</span>
-              <div class="seg compact" role="radiogroup" aria-labelledby="azfw-tier-label">
-                <label class="seg-opt"><input type="radio" name="azfw-tier" value="ns" checked><span>North-South</span></label>
-                <label class="seg-opt"><input type="radio" name="azfw-tier" value="ew"><span>East-West</span></label>
+            <div class="field">
+              <span class="label" id="az-mode-label">Layout</span>
+              <div class="seg" role="radiogroup" aria-labelledby="az-mode-label">
+                <label class="seg-opt"><input type="radio" name="az-mode" value="reference" checked><span data-ver-tpl="v{ipPlan} Reference">v5.3 Reference</span></label>
+                <label class="seg-opt"><input type="radio" name="az-mode" value="auto"><span>Auto right-size</span></label>
               </div>
-              <span class="pill info" id="azfw-chain-badge">—</span>
+              <p class="hint" id="mode-hint">Reference = the documented /13-per-region template. Auto = packs only what you enable into the smallest aligned blocks.</p>
             </div>
-            <div class="tier-head" id="azfw-pos-row" hidden>
-              <span class="label" id="azfw-pos-label">Position in chain</span>
-              <select id="azfw-pos" aria-labelledby="azfw-pos-label" style="flex:1; max-width:260px"></select>
-            </div>
-            <p class="hint" id="azfw-chain-hint" hidden><b>Dual N-S:</b> workloads → Azure Firewall → NS NVAs → Internet (<code>RT-AzureFirewallSubnet</code> with 0/0 → NS ILB). <b>Dual E-W:</b> spokes/on-prem → Azure Firewall → EW NVAs → destination. <b>Single-tier:</b> everything → Azure Firewall → the NVA tier — no tier choice needed.</p>
+            <label class="check" id="row-region2">
+              <input type="checkbox" id="az-region2" checked>
+              <span>Keep room for a 2nd Azure region (<code id="region2-cidr">—</code>) <small>an equal block stays free, nothing is deployed</small></span>
+            </label>
+            <label class="check" id="row-headroom">
+              <input type="checkbox" id="az-headroom" checked>
+              <span>Reserve growth headroom in spoke pools (≈2×)</span>
+            </label>
           </div>
+        </section>
 
-          <label class="check" id="row-azfw-reserve"><input type="checkbox" id="sec-azfw-reserve" checked><span>Reserve <code>AzureFirewallSubnet</code> + mgmt subnet <small>(native exit ramp)</small> <a class="ref" href="https://learn.microsoft.com/azure/cloud-adoption-framework/ready/landing-zone/design-principles" target="_blank" rel="noopener noreferrer" title="ALZ design principles — keeping the Azure-native exit ramp pre-provisioned">ⓘ</a></span></label>
-        </div>
-
-        <div id="azfw-config" class="stack" hidden>
-          <label class="check"><input type="checkbox" id="azfw-mgmt" checked><span>Deploy <code>AzureFirewallManagementSubnet</code> <small>(required for forced tunneling)</small></span></label>
-          <p class="hint">Azure Firewall is platform-HA (availability zones) — no ILB or instance count needed. East-west SNAT requires Private IP ranges = <code>255.255.255.255/32</code> on the Firewall Policy <a class="ref" href="https://learn.microsoft.com/azure/firewall/snat-private-range" target="_blank" rel="noopener noreferrer" title="Azure Firewall SNAT private IP address ranges — Microsoft Learn">ⓘ</a></p>
-        </div>
+        <section class="card" id="card-onprem">
+          <header class="card-head">
+            <h3>On-premises networks</h3>
+            <button id="btn-add-onprem" class="btn small" type="button">+ Add</button>
+          </header>
+          <div class="card-body">
+            <p class="hint">Checked for overlap, then used in every on-prem route and NSG source.</p>
+            <div id="onprem-list" class="stack"></div>
+            <p class="hint subtle" id="onprem-empty">No on-prem networks: the design is Azure-only (no hybrid routes).</p>
+          </div>
+        </section>
       </div>
     </section>
 
-    <!-- 5 · Hub services -->
-    <section class="card" id="card-services">
-      <header class="card-head">
-        <span class="card-step">5</span>
-        <h2>Hub Services</h2>
-      </header>
-      <div class="card-body two-col">
-        <label class="check"><input type="checkbox" id="svc-bastion" checked><span>Azure Bastion <small>/26</small></span></label>
-        <label class="check"><input type="checkbox" id="svc-dns" checked><span>DNS Private Resolver <small>2 × /28</small></span></label>
-        <label class="check"><input type="checkbox" id="svc-dc" checked><span>Domain Controllers <small>/24</small></span></label>
-        <label class="check"><input type="checkbox" id="svc-mon" checked><span>Monitoring <small>/24</small></span></label>
-        <label class="check"><input type="checkbox" id="svc-kv" checked><span>Key Vault PEs <small>/24</small></span></label>
-        <label class="check"><input type="checkbox" id="svc-jump" checked><span>Jump Servers <small>/24</small></span></label>
-        <label class="check"><input type="checkbox" id="svc-pe" checked><span>Hub Private Endpoints <small>/24</small></span></label>
-        <label class="check"><input type="checkbox" id="svc-mgmt" checked><span>Management section <small>3 × /24</small></span></label>
-        <label class="check"><input type="checkbox" id="svc-ddos" checked><span>DDoS Network Protection <small>plan</small></span></label>
+    <!-- ── STEP 2 · Hub ── -->
+    <section class="step" id="step-hub" data-step="hub">
+      <h2 class="step-h">
+        <button class="step-head" type="button" id="step-hub-head" aria-expanded="false" aria-controls="step-hub-body">
+          <span class="step-num" aria-hidden="true">2</span>
+          <span class="step-title">Hub</span>
+          <span class="step-sum" id="sum-hub"></span>
+          <svg class="chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </h2>
+      <div class="step-body" id="step-hub-body" role="region" aria-labelledby="step-hub-head" hidden>
+
+        <section class="card" id="card-security">
+          <header class="card-head"><h3>Inspection &amp; firewall</h3></header>
+          <div class="card-body">
+            <div class="arch-grid" role="radiogroup" aria-label="Inspection architecture">
+              <label class="arch-opt"><input type="radio" name="sec-arch" value="azfw">
+                <span class="arch-title">Azure Firewall <span class="arch-tag">Azure-native</span></span>
+                <span class="arch-desc">Managed, zone-redundant. No load balancers or NVA sizing to design.</span>
+              </label>
+              <label class="arch-opt"><input type="radio" name="sec-arch" value="single">
+                <span class="arch-title">Single NVA tier</span>
+                <span class="arch-desc">One third-party tier inspects Internet and east-west traffic.</span>
+              </label>
+              <label class="arch-opt"><input type="radio" name="sec-arch" value="dual" checked>
+                <span class="arch-title">Dual NVA tier</span>
+                <span class="arch-desc" data-ver-tpl="v{ipPlan} reference: separate North-South and East-West tiers.">v5.3 reference: separate North-South and East-West tiers.</span>
+              </label>
+              <label class="arch-opt"><input type="radio" name="sec-arch" value="none">
+                <span class="arch-title">No inspection</span>
+                <span class="arch-desc">System routing only. NSGs are the only control.</span>
+              </label>
+            </div>
+
+            <div id="nva-config" class="stack">
+              <div class="tier-row" id="tier-ns">
+                <div class="tier-head">
+                  <span class="label" id="tier-ns-label">North-South tier</span>
+                  <span class="pill ok" id="ns-badge">HA (ILB)</span>
+                  <button id="ns-add-group" class="btn small adv" type="button">+ Group</button>
+                </div>
+                <div id="ns-groups" class="stack"></div>
+              </div>
+              <div class="tier-row" id="tier-ew">
+                <div class="tier-head">
+                  <span class="label" id="tier-ew-label">East-West tier</span>
+                  <span class="pill ok" id="ew-badge">HA (ILB)</span>
+                  <button id="ew-add-group" class="btn small adv" type="button">+ Group</button>
+                </div>
+                <div id="ew-groups" class="stack"></div>
+              </div>
+              <p class="hint">2–3 NVAs run active-active behind an internal load balancer. A single NVA is a single point of failure. VMSS autoscales between a minimum and a maximum.</p>
+
+              <button type="button" class="link-btn" id="sec-adv-toggle" aria-expanded="false" aria-controls="card-security">
+                <svg class="chev" viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span>Advanced: chains, naming, Azure Firewall chaining</span>
+              </button>
+
+              <p class="hint adv">Each tier can hold an <b>ordered chain of NVA groups</b>. Route tables send traffic to the <b>entry</b> group's VIP (.100); every further chained group gets its own /24 subnet (VIP .100 there) and the previous hop's route table forwards to it. Each group SNATs to its forwarding NIC, so every chain segment stays flow-symmetric. Standalone groups (for example an explicit proxy) share the entry subnet on the VIP ladder (.101+). Reorder with ↑↓. The full inventory is in the IP Plan tab.</p>
+
+              <div class="tier-row adv" id="azfw-add-block" hidden>
+                <label class="check"><input type="checkbox" id="azfw-add"><span><b>Add Azure Firewall</b> to the <span id="azfw-add-arch">dual</span>-tier design <small>chained inspection, the NVA tiers stay</small></span></label>
+                <div class="tier-head" id="azfw-tier-row" hidden>
+                  <span class="label" id="azfw-tier-label">Chain it into</span>
+                  <div class="seg compact" role="radiogroup" aria-labelledby="azfw-tier-label">
+                    <label class="seg-opt"><input type="radio" name="azfw-tier" value="ns" checked><span>North-South</span></label>
+                    <label class="seg-opt"><input type="radio" name="azfw-tier" value="ew"><span>East-West</span></label>
+                  </div>
+                  <span class="pill info" id="azfw-chain-badge">—</span>
+                </div>
+                <div class="tier-head" id="azfw-pos-row" hidden>
+                  <span class="label" id="azfw-pos-label">Position in chain</span>
+                  <select id="azfw-pos" aria-labelledby="azfw-pos-label" style="flex:1; max-width:260px"></select>
+                </div>
+                <p class="hint" id="azfw-chain-hint" hidden><b>Dual N-S:</b> workloads → Azure Firewall → NS NVAs → Internet. <b>Dual E-W:</b> spokes/on-prem → Azure Firewall → EW NVAs → destination. <b>Single tier:</b> everything → Azure Firewall → the NVA tier.</p>
+              </div>
+
+              <label class="check adv" id="row-azfw-reserve"><input type="checkbox" id="sec-azfw-reserve" checked><span>Reserve <code>AzureFirewallSubnet</code> + management subnet <small>keeps the Azure-native exit ramp open</small></span></label>
+            </div>
+
+            <div id="azfw-config" class="stack" hidden>
+              <label class="check"><input type="checkbox" id="azfw-mgmt" checked><span>Deploy <code>AzureFirewallManagementSubnet</code> <small>required for forced tunneling</small></span></label>
+              <p class="hint">Azure Firewall is highly available by platform (availability zones): no load balancer or instance count to plan.</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" id="card-conn">
+          <header class="card-head"><h3>Hybrid connectivity</h3></header>
+          <div class="card-body">
+            <p class="hint subtle" id="conn-gate-hint" hidden>Add an on-premises network in step 1 first: gateways need a remote site.</p>
+            <label class="check"><input type="checkbox" id="conn-er" checked><span>ExpressRoute gateway <small>ErGw2AZ+, FastPath off</small></span></label>
+            <label class="check"><input type="checkbox" id="conn-vpn" checked><span>VPN gateway <small>VpnGw2AZ+, backup path</small></span></label>
+            <label class="check"><input type="checkbox" id="conn-rs"><span>Azure Route Server <small>dynamic route exchange with NVAs</small></span></label>
+          </div>
+        </section>
+
+        <section class="card" id="card-services">
+          <header class="card-head"><h3>Hub services</h3></header>
+          <div class="card-body two-col">
+            <label class="check"><input type="checkbox" id="svc-bastion" checked><span>Azure Bastion <small>/26</small></span></label>
+            <label class="check"><input type="checkbox" id="svc-dns" checked><span>DNS Private Resolver <small>2 × /28</small></span></label>
+            <label class="check"><input type="checkbox" id="svc-dc" checked><span>Domain Controllers <small>/24</small></span></label>
+            <label class="check"><input type="checkbox" id="svc-mon" checked><span>Monitoring <small>/24</small></span></label>
+            <label class="check"><input type="checkbox" id="svc-kv" checked><span>Key Vault PEs <small>/24</small></span></label>
+            <label class="check"><input type="checkbox" id="svc-jump" checked><span>Jump Servers <small>/24</small></span></label>
+            <label class="check"><input type="checkbox" id="svc-pe" checked><span>Hub Private Endpoints <small>/24</small></span></label>
+            <label class="check"><input type="checkbox" id="svc-mgmt" checked><span>Management section <small>3 × /24</small></span></label>
+            <label class="check"><input type="checkbox" id="svc-ddos" checked><span>DDoS Network Protection <small>plan</small></span></label>
+          </div>
+        </section>
       </div>
     </section>
 
-    <!-- 6 · Spokes -->
-    <section class="card" id="card-spokes">
-      <header class="card-head">
-        <span class="card-step">6</span>
-        <h2>Spoke VNets <small>(T-shirt catalog)</small></h2>
-        <button id="btn-add-spoke" class="btn small" type="button">+ Add</button>
-      </header>
-      <div class="card-body">
-        <p class="hint">Any environment, any mix. Sizes: <b>S</b> /24 · <b>M</b> /22 · <b>L</b> /20 <a class="ref" href="https://learn.microsoft.com/azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing" target="_blank" rel="noopener noreferrer" title="CAF: plan for IP addressing — T-shirt sizing for subscription vending">ⓘ</a> Name + env + region build every generated name: <code>vnet-crm-prod-westeurope</code>, <code>snet-web-…</code>, <code>nsg-web-…</code>, <code>rt-…</code></p>
-        <datalist id="env-list"></datalist>
-        <div id="spoke-list" class="stack"></div>
-        <p class="hint subtle" id="spoke-empty">No spokes yet — add your first workload.</p>
-        <div id="pool-meters" class="stack"></div>
+    <!-- ── STEP 3 · Workloads ── -->
+    <section class="step" id="step-workloads" data-step="workloads">
+      <h2 class="step-h">
+        <button class="step-head" type="button" id="step-workloads-head" aria-expanded="false" aria-controls="step-workloads-body">
+          <span class="step-num" aria-hidden="true">3</span>
+          <span class="step-title">Workloads</span>
+          <span class="step-sum" id="sum-workloads"></span>
+          <svg class="chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </h2>
+      <div class="step-body" id="step-workloads-body" role="region" aria-labelledby="step-workloads-head" hidden>
+
+        <section class="card" id="card-spokes">
+          <header class="card-head">
+            <h3>Spoke VNets</h3>
+            <button id="btn-bulk-spokes" class="btn small" type="button" aria-expanded="false" aria-controls="bulk-panel">Paste list</button>
+            <button id="btn-add-spoke" class="btn small" type="button">+ Add</button>
+          </header>
+          <div class="card-body">
+            <p class="hint">One spoke per workload and environment. Sizes: <b>S</b> /24 · <b>M</b> /22 · <b>L</b> /20. The address range and name appear under each row.</p>
+
+            <div class="bulk-panel" id="bulk-panel" hidden>
+              <label class="label" for="bulk-text">One spoke per line: <code>name, environment, size</code></label>
+              <textarea id="bulk-text" rows="5" spellcheck="false" autocomplete="off" placeholder="crm, prod, M&#10;crm, dev, S&#10;analytics prod L"></textarea>
+              <p class="hint" id="bulk-hint">Commas, tabs or spaces all work. Environment defaults to prod, size to M.</p>
+              <div class="bulk-actions">
+                <button id="bulk-add" class="btn primary small" type="button">Add spokes</button>
+                <button id="bulk-cancel" class="btn small" type="button">Cancel</button>
+              </div>
+            </div>
+
+            <div class="spoke-filter" id="spoke-filter-row" hidden>
+              <label class="sr-only" for="spoke-filter">Filter spokes</label>
+              <input id="spoke-filter" type="text" autocomplete="off" spellcheck="false" placeholder="Filter by name, environment or size…">
+              <span class="hint" id="spoke-count" aria-live="polite"></span>
+            </div>
+
+            <datalist id="env-list"></datalist>
+            <div id="spoke-list" class="stack"></div>
+            <p class="hint subtle" id="spoke-empty">No spokes yet. Add your first workload.</p>
+            <div id="pool-meters" class="stack"></div>
+          </div>
+        </section>
       </div>
     </section>
   </aside>
@@ -228,16 +275,22 @@
   <!-- ════════════════ RESULTS ════════════════ -->
   <section class="results" id="results" aria-label="Generated design">
 
-    <div id="warnings" class="warnings" aria-live="polite"></div>
-
-    <nav class="tabs" role="tablist" aria-label="Design sections">
-      <button class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" id="tabbtn-overview" type="button">Overview</button>
-      <button class="tab" role="tab" aria-selected="false" aria-controls="tab-plan" id="tabbtn-plan" type="button">IP Plan</button>
-      <button class="tab" role="tab" aria-selected="false" aria-controls="tab-routing" id="tabbtn-routing" type="button">Routing</button>
-      <button class="tab" role="tab" aria-selected="false" aria-controls="tab-security" id="tabbtn-security" type="button">NSGs</button>
-      <button class="tab" role="tab" aria-selected="false" aria-controls="tab-ops" id="tabbtn-ops" type="button">Peering &amp; DNS</button>
-      <button class="tab" role="tab" aria-selected="false" aria-controls="tab-export" id="tabbtn-export" type="button">Export</button>
-    </nav>
+    <!-- sticky header: tabs + one design-status chip (opens the findings list) -->
+    <div class="results-head">
+      <nav class="tabs" role="tablist" aria-label="Design sections">
+        <button class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" id="tabbtn-overview" type="button">Overview</button>
+        <button class="tab" role="tab" aria-selected="false" aria-controls="tab-plan" id="tabbtn-plan" type="button" tabindex="-1">IP Plan</button>
+        <button class="tab" role="tab" aria-selected="false" aria-controls="tab-routing" id="tabbtn-routing" type="button" tabindex="-1">Routing</button>
+        <button class="tab" role="tab" aria-selected="false" aria-controls="tab-security" id="tabbtn-security" type="button" tabindex="-1">NSGs</button>
+        <button class="tab" role="tab" aria-selected="false" aria-controls="tab-ops" id="tabbtn-ops" type="button" tabindex="-1">Peering &amp; DNS</button>
+        <button class="tab" role="tab" aria-selected="false" aria-controls="tab-export" id="tabbtn-export" type="button" tabindex="-1">Export</button>
+      </nav>
+      <div class="health" id="health">
+        <button type="button" class="health-chip ok" id="health-chip" aria-expanded="false" aria-controls="findings"></button>
+        <span class="sr-only" id="health-live" aria-live="polite"></span>
+      </div>
+    </div>
+    <div id="findings" class="findings" hidden></div>
 
     <div class="tabpanes">
       <section id="tab-overview" role="tabpanel" aria-labelledby="tabbtn-overview">
@@ -259,11 +312,21 @@
       </section>
 
       <section id="tab-routing" role="tabpanel" aria-labelledby="tabbtn-routing" hidden>
+        <div class="block-tools">
+          <span class="hint" id="rt-count"></span>
+          <button type="button" class="btn small" data-blocks="#route-tables" data-open="1">Expand all</button>
+          <button type="button" class="btn small" data-blocks="#route-tables" data-open="0">Collapse all</button>
+        </div>
         <div id="route-tables"></div>
         <div class="panel"><h3>BGP Propagation Guardrails</h3><div id="bgp-table"></div></div>
       </section>
 
       <section id="tab-security" role="tabpanel" aria-labelledby="tabbtn-security" hidden>
+        <div class="block-tools">
+          <span class="hint" id="nsg-count"></span>
+          <button type="button" class="btn small" data-blocks="#nsg-list" data-open="1">Expand all</button>
+          <button type="button" class="btn small" data-blocks="#nsg-list" data-open="0">Collapse all</button>
+        </div>
         <div id="nsg-list"></div>
         <div class="panel"><h3>Application Security Groups</h3><div id="asg-table"></div></div>
       </section>
@@ -276,11 +339,11 @@
       <section id="tab-export" role="tabpanel" aria-labelledby="tabbtn-export" hidden>
         <div class="panel">
           <h3>Export Design</h3>
-          <p class="hint">Everything is generated from the current configuration — re-export after any change.</p>
+          <p class="hint">Everything is generated from the current configuration. Re-export after any change.</p>
           <p class="hint err" id="export-gate" role="status" aria-live="polite" hidden></p>
           <div class="export-grid">
             <button id="exp-md" class="btn primary" type="button">Markdown Report (.md)</button>
-            <button id="exp-csv-all" class="btn" type="button">All-in-one (.csv) — VNets + Subnets + RTs + NSGs</button>
+            <button id="exp-csv-all" class="btn" type="button">All-in-one (.csv): VNets + Subnets + RTs + NSGs</button>
             <button id="exp-csv-subnets" class="btn" type="button">Subnets (.csv)</button>
             <button id="exp-csv-routes" class="btn" type="button">Route Tables (.csv)</button>
             <button id="exp-csv-nsg" class="btn" type="button">NSG Rules (.csv)</button>
@@ -298,14 +361,20 @@
   </section>
 </main>
 
+<!-- phones / tablets: one pane at a time -->
+<nav class="viewbar" id="viewbar" aria-label="Switch between inputs and design">
+  <button type="button" class="viewbar-btn active" data-view="config" aria-pressed="true">Inputs</button>
+  <button type="button" class="viewbar-btn" data-view="results" aria-pressed="false">Design <span class="viewbar-status" id="viewbar-status"></span></button>
+</nav>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <!-- bump ?v= on every release so browsers never serve a stale build -->
-<script src="js/version.js?v=2.9.0"></script>
-<script src="js/config.js?v=2.9.0"></script>
-<script src="js/cidr.js?v=2.9.0"></script>
-<script src="js/engine.js?v=2.9.0"></script>
-<script src="js/export.js?v=2.9.0"></script>
-<script src="js/app.js?v=2.9.0"></script>
+<script src="js/version.js?v=2.10.0"></script>
+<script src="js/config.js?v=2.10.0"></script>
+<script src="js/cidr.js?v=2.10.0"></script>
+<script src="js/engine.js?v=2.10.0"></script>
+<script src="js/export.js?v=2.10.0"></script>
+<script src="js/app.js?v=2.10.0"></script>
 </body>
 </html>

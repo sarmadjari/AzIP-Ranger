@@ -19,6 +19,7 @@
 * **Auto-Assigned IPs**: The engine handles all the tricky VIP layouts (`.100`, `.101`, etc.) and static NIC assignments (`.4` to `.99`) for HA clusters and VMSS.
 * **Spoke Sizing**: Use standard `S` (`/24`), `M` (`/22`), or `L` (`/20`) sizes, or switch to "Auto Right-Size" mode to pack spokes as tightly as possible.
 * **CAF-style Naming**: Spoke VNets, subnets, NSGs, route tables and chain load balancers use CAF abbreviations (`vnet-`, `snet-`, `nsg-`, `rt-`, `lbi-`, `vmss-`). Hub objects keep descriptive identifiers (`RT-GatewaySubnet`, `NSG-Bastion`, `ILB-NS-Outbound`) and Azure-mandated subnet names.
+* **Guided Inputs**: Three steps (Network, Hub, Workloads). Advanced options such as NVA chains stay out of the way until needed. One status chip lists every finding and jumps to the input it is about; each spoke shows its address range and name as you type. Destructive actions (remove, reset, load) offer Undo.
 * **Visual Topology**: See your design live with an interactive SVG diagram that shows traffic flow, routing paths, and spoke details.
 * **Export Options**: Save your work as JSON, download a Markdown report, or grab CSVs for subnets, route tables, and NSG rules.
 

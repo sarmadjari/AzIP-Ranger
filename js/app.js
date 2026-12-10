@@ -15,6 +15,16 @@
   let seq = 100;
   let diagramExpanded = false;
 
+  /* UI-only preferences (never part of the saved design) */
+  const LS_UI = "alz-designer-ui-v1";
+  const ui = { step: "network", advanced: false, findingsOpen: false, view: "config" };
+  try { Object.assign(ui, JSON.parse(localStorage.getItem(LS_UI) || "{}")); } catch (e) { /* private mode */ }
+  ui.view = "config";
+  const saveUi = () => { try { localStorage.setItem(LS_UI, JSON.stringify(ui)); } catch (e) { /* private mode */ } };
+  let spokeFilter = "";
+  let lastErrCount = 0;
+  const debounce = (fn, ms) => { let h; return () => { clearTimeout(h); h = setTimeout(fn, ms); }; };
+
   /* dropdown/value lists live in config.js, safe fallbacks here */
   const CFG = window.AZIP_CONFIG || {
     defaults: { region: "westeurope", environment: "prod" },
@@ -108,12 +118,35 @@
   }
   const noteHtml = (s) => refLinks(esc(s));
 
-  function toast(msg) {
+  function toast(msg, opts) {
     const t = $("#toast");
-    t.textContent = msg;
+    t.textContent = "";
+    const span = document.createElement("span");
+    span.textContent = msg;
+    t.appendChild(span);
+    if (opts && opts.action) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "toast-action";
+      b.textContent = opts.action;
+      b.addEventListener("click", () => { clearTimeout(toast._h); t.classList.remove("show"); opts.onAction(); });
+      t.appendChild(b);
+    }
     t.classList.add("show");
     clearTimeout(toast._h);
-    toast._h = setTimeout(() => t.classList.remove("show"), 2400);
+    toast._h = setTimeout(() => t.classList.remove("show"), opts && opts.action ? 8000 : 2400);
+  }
+
+  /** apply a destructive change, then offer Undo (restores the whole design) */
+  function withUndo(label, mutate) {
+    const before = JSON.stringify(state);
+    mutate();
+    toast(label, { action: "Undo", onAction: () => {
+      state = JSON.parse(before);
+      writeInputs();
+      recompute();
+      toast("Restored");
+    } });
   }
 
   function download(filename, content, mime) {
@@ -235,6 +268,7 @@
   }
 
   function writeInputs() {
+    [...(state.spokes || []), ...(state.onprem || [])].forEach(x => { if (typeof x.id === "number" && x.id > seq) seq = x.id; });
     $("#az-cidr").value = state.azure.cidr;
     $("#az-region").value = state.azure.region || "westeurope";
     $$('input[name="az-mode"]').forEach(r => r.checked = r.value === state.azure.mode);
@@ -264,6 +298,7 @@
   }
 
   /* ── on-prem dynamic rows ── */
+  const TRASH = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 4h10M6.5 4V2.5h3V4M5 4l.6 9.5A1 1 0 0 0 6.6 14.5h2.8a1 1 0 0 0 1-.95L11 4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   function renderOnpremRows() {
     const wrap = $("#onprem-list");
     wrap.innerHTML = "";
@@ -273,14 +308,16 @@
       row.innerHTML =
         `<input type="text" autocomplete="off" spellcheck="false" placeholder="Site name…" aria-label="On-prem site name" value="${esc(o.name)}" data-f="name">` +
         `<input type="text" class="mono" autocomplete="off" spellcheck="false" placeholder="192.168.0.0/16…" aria-label="On-prem CIDR" value="${esc(o.cidr)}" data-f="cidr">` +
-        `<button class="btn danger-ghost" type="button" aria-label="Remove ${esc(o.name || "site")}" title="Remove">` +
-        `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 4h10M6.5 4V2.5h3V4M5 4l.6 9.5A1 1 0 0 0 6.6 14.5h2.8a1 1 0 0 0 1-.95L11 4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`;
+        `<button class="btn danger-ghost" type="button" aria-label="Remove ${esc(o.name || "site")}" title="Remove">${TRASH}</button>` +
+        `<p class="row-msg hint err" hidden></p>`;
       row.querySelectorAll("input").forEach(inp => {
-        inp.addEventListener("input", () => { o[inp.dataset.f] = inp.value; recompute(); });
+        inp.addEventListener("input", () => { o[inp.dataset.f] = inp.value; recompute(false); });
       });
       row.querySelector("button").addEventListener("click", () => {
-        state.onprem = state.onprem.filter(x => x !== o);
-        renderOnpremRows(); recompute();
+        withUndo(`Removed ${o.name || "on-prem network"}`, () => {
+          state.onprem = state.onprem.filter(x => x !== o);
+          renderOnpremRows(); recompute();
+        });
       });
       wrap.appendChild(row);
     });
@@ -294,40 +331,130 @@
     recompute();
   });
 
-  /* ── spoke dynamic rows (name · env · size) ── */
+  /* ── spoke dynamic rows (name · env · size, with the allocation below) ── */
   function renderSpokeRows() {
     const wrap = $("#spoke-list");
     wrap.innerHTML = "";
-    (state.spokes || []).forEach((s) => {
+    const all = state.spokes || [];
+    const q = spokeFilter.trim().toLowerCase();
+    let shown = 0;
+    all.forEach((s) => {
+      if (q && !`${s.name} ${s.env} ${s.size}`.toLowerCase().includes(q)) return;
+      shown++;
       const row = document.createElement("div");
       row.className = "spoke-row";
+      row.dataset.id = String(s.id);
       row.innerHTML =
         `<input type="text" autocomplete="off" spellcheck="false" placeholder="workload name…" aria-label="Spoke name" value="${esc(s.name)}" data-f="name">` +
         `<input type="text" autocomplete="off" spellcheck="false" placeholder="env…" aria-label="Environment" list="env-list" value="${esc(s.env)}" data-f="env">` +
         `<select aria-label="Spoke size" data-f="size">` +
           (CFG.spokeSizes || []).map(z => `<option value="${esc(z.value)}"${s.size === z.value ? " selected" : ""}>${esc(z.name)}</option>`).join("") +
         `</select>` +
-        `<button class="btn danger-ghost" type="button" aria-label="Remove spoke ${esc(s.name || "")}" title="Remove">` +
-        `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 4h10M6.5 4V2.5h3V4M5 4l.6 9.5A1 1 0 0 0 6.6 14.5h2.8a1 1 0 0 0 1-.95L11 4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`;
+        `<button class="btn danger-ghost" type="button" aria-label="Remove spoke ${esc(s.name || "")}" title="Remove">${TRASH}</button>` +
+        `<div class="spoke-meta"></div>`;
       row.querySelectorAll("input").forEach(inp => {
-        inp.addEventListener("input", () => { s[inp.dataset.f] = inp.value; recompute(); });
+        inp.addEventListener("input", () => { s[inp.dataset.f] = inp.value; recompute(false); });
       });
-      row.querySelector("select").addEventListener("change", (e) => { s.size = e.target.value; recompute(); });
+      row.querySelector("select").addEventListener("change", (ev) => { s.size = ev.target.value; recompute(); });
       row.querySelector("button").addEventListener("click", () => {
-        state.spokes = state.spokes.filter(x => x !== s);
-        renderSpokeRows(); recompute();
+        withUndo(`Removed spoke ${s.name || ""}`.trim(), () => {
+          state.spokes = state.spokes.filter(x => x !== s);
+          renderSpokeRows(); recompute();
+        });
       });
       wrap.appendChild(row);
     });
-    $("#spoke-empty").hidden = (state.spokes || []).length > 0;
+    $("#spoke-empty").hidden = all.length > 0;
+    $("#spoke-filter-row").hidden = all.length <= 8 && !q;
+    $("#spoke-count").textContent = q ? `${shown} of ${all.length}` : `${all.length} spokes`;
   }
   $("#btn-add-spoke").addEventListener("click", () => {
+    spokeFilter = ""; $("#spoke-filter").value = "";
     state.spokes.push({ id: ++seq, name: "", env: (CFG.defaults && CFG.defaults.environment) || "prod", size: (CFG.spokeSizes && CFG.spokeSizes[1] && CFG.spokeSizes[1].value) || "M" });
     renderSpokeRows();
     const inputs = $("#spoke-list").querySelectorAll(".spoke-row:last-child input");
     if (inputs[0]) inputs[0].focus();
     recompute();
   });
+  $("#spoke-filter").addEventListener("input", (ev) => { spokeFilter = ev.target.value; renderSpokeRows(); syncRowFeedback(); });
+
+  /* bulk add: one spoke per line, "name, env, size" (commas, tabs or spaces) */
+  function parseSpokeLines(text) {
+    const sizes = CFG.spokeSizes || [];
+    const dfltEnv = (CFG.defaults && CFG.defaults.environment) || "prod";
+    const dfltSize = (sizes[1] && sizes[1].value) || (sizes[0] && sizes[0].value) || "M";
+    const words = { small: "S", medium: "M", large: "L" };
+    const sizeOf = (tok) => {
+      const t = tok.toLowerCase();
+      const byValue = sizes.find(z => String(z.value).toLowerCase() === t);
+      if (byValue) return byValue.value;
+      const byPrefix = sizes.find(z => `/${z.prefix}` === t);
+      if (byPrefix) return byPrefix.value;
+      return words[t] && sizes.some(z => z.value === words[t]) ? words[t] : null;
+    };
+    const out = [];
+    text.split(/\r?\n/).forEach((line, i) => {
+      const toks = line.split(/[,;\t ]+/).map(x => x.trim()).filter(Boolean);
+      if (!toks.length) return;
+      if (i === 0 && /^(name|workload|spoke)$/i.test(toks[0])) return;        // header row
+      const sp = { name: toks[0], env: null, size: null };
+      toks.slice(1).forEach(tok => {
+        const z = sizeOf(tok);
+        if (z && !sp.size) sp.size = z;
+        else if (!sp.env) sp.env = tok;
+      });
+      out.push({ name: sp.name, env: sp.env || dfltEnv, size: sp.size || dfltSize });
+    });
+    return out;
+  }
+  function toggleBulk(open) {
+    const panel = $("#bulk-panel");
+    panel.hidden = !open;
+    $("#btn-bulk-spokes").setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) $("#bulk-text").focus();
+  }
+  $("#btn-bulk-spokes").addEventListener("click", () => toggleBulk($("#bulk-panel").hidden));
+  $("#bulk-cancel").addEventListener("click", () => toggleBulk(false));
+  $("#bulk-text").addEventListener("input", () => {
+    const n = parseSpokeLines($("#bulk-text").value).length;
+    $("#bulk-add").textContent = n ? `Add ${n} spoke${n === 1 ? "" : "s"}` : "Add spokes";
+  });
+  $("#bulk-add").addEventListener("click", () => {
+    const rows = parseSpokeLines($("#bulk-text").value);
+    if (!rows.length) { toast("Nothing to add: one spoke per line"); return; }
+    withUndo(`Added ${rows.length} spoke${rows.length === 1 ? "" : "s"}`, () => {
+      rows.forEach(r => state.spokes.push({ id: ++seq, name: r.name, env: r.env, size: r.size }));
+      spokeFilter = ""; $("#spoke-filter").value = "";
+      $("#bulk-text").value = ""; $("#bulk-add").textContent = "Add spokes";
+      toggleBulk(false);
+      renderSpokeRows(); recompute();
+    });
+  });
+
+  /* per-row feedback that must not rebuild the rows (keeps typing focus):
+     on-prem validation errors, and each spoke's address range + VNet name */
+  function syncRowFeedback() {
+    $$("#onprem-list .onprem-row").forEach((row, i) => {
+      const m = plan.msgs.find(x => x.level === "err" && x.field === `onprem:${i}`);
+      const inp = row.querySelector('input[data-f="cidr"]');
+      const msg = row.querySelector(".row-msg");
+      inp.classList.toggle("invalid", !!m);
+      if (m) inp.setAttribute("aria-invalid", "true"); else inp.removeAttribute("aria-invalid");
+      msg.hidden = !m;
+      msg.textContent = m ? m.text.replace(/\s*\(Section [\d.]+\)\.?\s*$/, "") : "";
+    });
+    const byId = {};
+    (plan.pools || []).forEach(p => p.allocs.forEach(al => { byId[al.id] = al; }));
+    $$("#spoke-list .spoke-row").forEach(row => {
+      const meta = row.querySelector(".spoke-meta");
+      const s = (state.spokes || []).find(x => String(x.id) === row.dataset.id);
+      if (!meta || !s) return;
+      const al = byId[s.id];
+      if (!String(s.name || "").trim()) { meta.className = "spoke-meta draft"; meta.textContent = "Draft: give it a name to allocate a range"; }
+      else if (al) { meta.className = "spoke-meta"; meta.innerHTML = `<b class="mono">${esc(al.cidr)}</b> <span class="mono">${esc(al.name)}</span>`; }
+      else { meta.className = "spoke-meta err"; meta.textContent = plan.ok ? "Not allocated: see the findings" : "Waiting for a valid design"; }
+    });
+  }
 
   /* ── ordered NVA group rows per tier (chained by sort order) ── */
   function renderTierGroups(k) {
@@ -349,17 +476,17 @@
         : "Chain hop, gets its own /24 internal subnet with VIP .100; the previous hop's route table forwards to it";
       row.innerHTML =
         `<div class="tier-head">
-           <span class="pill ${pillCls}" title="${pillTip}">${pillTxt}</span>
-           <input type="text" class="g-name" autocomplete="off" spellcheck="false" placeholder="group name… e.g. fortigate" aria-label="NVA group ${gi + 1} name" value="${esc(g.name || "")}">
+           <span class="pill ${pillCls} adv" title="${pillTip}">${pillTxt}</span>
+           <input type="text" class="g-name adv" autocomplete="off" spellcheck="false" placeholder="group name… e.g. fortigate" aria-label="NVA group ${gi + 1} name" value="${esc(g.name || "")}">
            <div class="seg compact" role="radiogroup" aria-label="Group ${gi + 1} deployment model">
              <label class="seg-opt"><input type="radio" name="${kindName}" value="vm"${g.kind !== "vmss" ? " checked" : ""}><span>VMs</span></label>
              <label class="seg-opt"><input type="radio" name="${kindName}" value="vmss"${g.kind === "vmss" ? " checked" : ""}><span>VMSS</span></label>
            </div>
-           <button class="btn icon-btn g-up" type="button" aria-label="Move group ${gi + 1} up"${gi === 0 ? " disabled" : ""}>↑</button>
-           <button class="btn icon-btn g-down" type="button" aria-label="Move group ${gi + 1} down"${gi === tier.groups.length - 1 ? " disabled" : ""}>↓</button>
-           <button class="btn danger-ghost g-del" type="button" aria-label="Remove group ${gi + 1}"${tier.groups.length === 1 ? " disabled" : ""}>✕</button>
+           <button class="btn icon-btn g-up adv" type="button" aria-label="Move group ${gi + 1} up"${gi === 0 ? " disabled" : ""}>↑</button>
+           <button class="btn icon-btn g-down adv" type="button" aria-label="Move group ${gi + 1} down"${gi === tier.groups.length - 1 ? " disabled" : ""}>↓</button>
+           <button class="btn danger-ghost g-del adv" type="button" aria-label="Remove group ${gi + 1}"${tier.groups.length === 1 ? " disabled" : ""}>✕</button>
          </div>
-         <div class="tier-head">
+         <div class="tier-head adv">
            <label class="check g-sa" title="Standalone groups sit outside the chain, no UDR points at them; clients reach them directly (explicit proxy pattern)."><input type="checkbox" class="g-alone"${g.standalone ? " checked" : ""}><span>standalone <small>(e.g., explicit proxy, not chained)</small></span></label>
          </div>
          <div class="tier-controls">` +
@@ -368,25 +495,27 @@
              <label class="count-field"><span>Max</span><input type="number" class="g-max" min="1" max="50" step="1" value="${g.max}" inputmode="numeric"></label>
              <span class="hint" style="align-self:center">vmss-${esc(gslug)}</span>`
           : `<label class="count-field"><span>NVAs</span><select class="g-count">${(CFG.nvaVmCounts && CFG.nvaVmCounts.length ? CFG.nvaVmCounts : [1, 2, 3]).map(n => `<option value="${n}"${g.count === n ? " selected" : ""}>${n}</option>`).join("")}</select></label>
-             <div class="nva-names g-names">` +
+             <div class="nva-names g-names adv">` +
               Array.from({ length: g.count }, (_, i) =>
                 `<input type="text" autocomplete="off" spellcheck="false" placeholder="nva-${esc(gslug)}-0${i + 1}…" aria-label="Group ${gi + 1} NVA ${i + 1} name" value="${esc((g.names && g.names[i]) || "")}" data-i="${i}">`).join("") +
              `</div>`) +
         `</div>`;
-      row.querySelector(".g-name").addEventListener("input", (e) => { g.name = e.target.value; recompute(); });
+      row.querySelector(".g-name").addEventListener("input", (e) => { g.name = e.target.value; recompute(false); });
       row.querySelector(".g-alone").addEventListener("change", (e) => { g.standalone = e.target.checked; renderTierGroups(k); recompute(); });
       row.querySelectorAll(`input[name="${kindName}"]`).forEach(r =>
         r.addEventListener("change", () => { g.kind = r.value; renderTierGroups(k); recompute(); }));
       const sel = row.querySelector(".g-count");
       if (sel) sel.addEventListener("change", () => { g.count = clampInt(sel.value, 1, VM_MAX, 2); renderTierGroups(k); recompute(); });
       row.querySelectorAll(".g-names input").forEach(inp =>
-        inp.addEventListener("input", () => { g.names = g.names || []; g.names[+inp.dataset.i] = inp.value; recompute(); }));
+        inp.addEventListener("input", () => { g.names = g.names || []; g.names[+inp.dataset.i] = inp.value; recompute(false); }));
       const mn = row.querySelector(".g-min"), mx = row.querySelector(".g-max");
       if (mn) mn.addEventListener("input", () => { g.min = clampInt(mn.value, 1, 50, 2); recompute(); });
       if (mx) mx.addEventListener("input", () => { g.max = clampInt(mx.value, 1, 50, 4); recompute(); });
       row.querySelector(".g-up").addEventListener("click", () => { const a = tier.groups; [a[gi - 1], a[gi]] = [a[gi], a[gi - 1]]; renderTierGroups(k); recompute(); });
       row.querySelector(".g-down").addEventListener("click", () => { const a = tier.groups; [a[gi + 1], a[gi]] = [a[gi], a[gi + 1]]; renderTierGroups(k); recompute(); });
-      row.querySelector(".g-del").addEventListener("click", () => { tier.groups.splice(gi, 1); renderTierGroups(k); recompute(); });
+      row.querySelector(".g-del").addEventListener("click", () => {
+        withUndo(`Removed NVA group ${g.name || gi + 1}`, () => { tier.groups.splice(gi, 1); renderTierGroups(k); recompute(); });
+      });
       wrap.appendChild(row);
     });
   }
@@ -501,18 +630,82 @@
   /* ═══════════════════ RESULT RENDERING ═══════════════════════ */
 
   const ICONS = {
+    ok: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.2 8.3 7.2 10.2 10.9 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     err: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.8v3.8M8 11.2v.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
     warn: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 2.2 14.5 13.5H1.5L8 2.2Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 6.5v3M8 11.8v.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
     info: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 7.4v3.8M8 4.7v.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
   };
 
-  function renderWarnings() {
-    const order = { err: 0, warn: 1, info: 2 };
-    const msgs = [...plan.msgs].sort((a, b) => order[a.level] - order[b.level]);
-    $("#warnings").innerHTML = msgs.map(m =>
-      `<div class="alert ${m.level}">${ICONS[m.level]}<div class="alert-body"><b>${esc(m.title)}.</b> ${noteHtml(m.text)}</div></div>`
-    ).join("");
+  /* ── where a finding lives in the inputs ── */
+  function fieldTarget(field) {
+    if (!field) return null;
+    if (field.startsWith("onprem:")) {
+      return { step: "network", sel: `#onprem-list .onprem-row:nth-child(${Number(field.slice(7)) + 1}) input[data-f="cidr"]` };
+    }
+    return ({
+      "az-cidr":  { step: "network", sel: "#az-cidr" },
+      "az-mode":  { step: "network", sel: 'input[name="az-mode"]:checked' },
+      "onprem":   { step: "network", sel: "#card-onprem" },
+      "conn":     { step: "hub", sel: "#card-conn" },
+      "security": { step: "hub", sel: "#card-security" },
+      "services": { step: "hub", sel: "#card-services" },
+      "spokes":   { step: "workloads", sel: "#card-spokes" },
+    })[field] || null;
   }
+  function gotoField(field) {
+    const t = fieldTarget(field);
+    if (!t) return;
+    setView("config");
+    openStep(t.step);
+    const el = $(t.sel);
+    if (!el) return;
+    el.scrollIntoView({ block: "center" });
+    const focusEl = el.matches("input, select, button") ? el : el.querySelector("input:not([disabled]), select, button");
+    if (focusEl) focusEl.focus({ preventScroll: true });
+    const flash = el.closest(".card") || el;
+    flash.classList.remove("flash");
+    void flash.offsetWidth;                 // restart the animation
+    flash.classList.add("flash");
+  }
+
+  /* one status chip instead of a stack of banners; the drawer lists the
+     findings and links each one to the input it is about               */
+  function renderHealth() {
+    const order = { err: 0, warn: 1, info: 2 };
+    const msgs = [...plan.msgs].sort((x, y) => order[x.level] - order[y.level]);
+    const n = { err: 0, warn: 0, info: 0 };
+    msgs.forEach(m => { n[m.level]++; });
+    const plural = (c, w) => `${c} ${w}${c === 1 ? "" : "s"}`;
+    const level = n.err ? "err" : n.warn ? "warn" : "ok";
+    const label = n.err ? [plural(n.err, "error"), n.warn ? plural(n.warn, "warning") : ""].filter(Boolean).join(" · ")
+      : n.warn ? `Valid · ${plural(n.warn, "warning")}` : "Valid design";
+    if (n.err && !lastErrCount) ui.findingsOpen = true;      // errors always surface
+    lastErrCount = n.err;
+    const open = ui.findingsOpen && msgs.length > 0;
+    const chip = $("#health-chip");
+    chip.className = `health-chip ${level}`;
+    chip.disabled = !msgs.length;
+    chip.setAttribute("aria-expanded", open ? "true" : "false");
+    chip.innerHTML = `${ICONS[level]}<span class="health-label">${esc(label)}</span>` +
+      (n.info ? `<span class="health-notes">${plural(n.info, "note")}</span>` : "") +
+      (msgs.length ? `<svg class="chev" viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>` : "");
+    const live = $("#health-live");
+    if (live.textContent !== label) live.textContent = label;
+    const box = $("#findings");
+    box.hidden = !open;
+    box.innerHTML = msgs.map(m =>
+      `<div class="alert ${m.level}">${ICONS[m.level]}<div class="alert-body"><b>${esc(m.title)}.</b> ${noteHtml(m.text)}` +
+      (fieldTarget(m.field) ? ` <button type="button" class="link-btn goto" data-field="${esc(m.field)}">Show input</button>` : "") +
+      `</div></div>`).join("");
+    const vs = $("#viewbar-status");
+    vs.className = `viewbar-status ${level}`;
+    vs.textContent = n.err ? plural(n.err, "error") : n.warn ? plural(n.warn, "warning") : "";
+  }
+  $("#health-chip").addEventListener("click", () => { ui.findingsOpen = !ui.findingsOpen; saveUi(); renderHealth(); });
+  $("#findings").addEventListener("click", (ev) => {
+    const b = ev.target.closest(".goto");
+    if (b) gotoField(b.dataset.field);
+  });
 
   function statCard(label, value, sub, accent) {
     return `<div class="stat${accent ? " accent" : ""}"><div class="stat-label">${esc(label)}</div><div class="stat-value">${value}</div>${sub ? `<div class="stat-sub">${sub}</div>` : ""}</div>`;
@@ -625,7 +818,7 @@
       const sample = allAllocs.find(a => a.template === k);
       if (!sample) return;
       const t = plan.templates[k];
-      html += `<details class="block" style="margin-top:10px"><summary><svg class="chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>${esc(label)}<span class="sum-sub">example: ${esc(sample.name)} = ${sample.cidr}</span></summary><div class="block-body">` +
+      html += `<details class="block" style="margin-top:10px"${blockAttrs("tpl:" + k)}><summary><svg class="chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>${esc(label)}<span class="sum-sub">example: ${esc(sample.name)} = ${sample.cidr}</span></summary><div class="block-body">` +
         tbl(["Subnet", "CIDR", "Usable", "Purpose", "NSG"],
           t.map(s => {
             const snet = s.reserved || s.tier.startsWith("(") ? s.tier : `snet-${s.tier}-${sample.nameBase}`;
@@ -638,15 +831,37 @@
     wrap.innerHTML = html;
   }
 
+  /* open/closed state of every collapsible block survives re-renders */
+  const openBlocks = new Set();
+  document.addEventListener("toggle", (ev) => {
+    const d = ev.target;
+    if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
+    if (d.open) openBlocks.add(d.dataset.key); else openBlocks.delete(d.dataset.key);
+  }, true);
+  const blockAttrs = (key) => ` data-key="${esc(key)}"${openBlocks.has(key) ? " open" : ""}`;
+  const CHEV = `<svg class="chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  document.addEventListener("click", (ev) => {
+    const b = ev.target.closest("[data-blocks]");
+    if (!b) return;
+    const open = b.dataset.open === "1";
+    $$(`${b.dataset.blocks} details.block`).forEach(d => {
+      d.open = open;
+      if (open) openBlocks.add(d.dataset.key); else openBlocks.delete(d.dataset.key);
+    });
+  });
+
   function renderRoutes() {
     const wrap = $("#route-tables");
+    const real = plan.routeTables.filter(rt => !rt.name.startsWith("("));
+    $("#rt-count").textContent = real.length ? `${real.length} route table${real.length === 1 ? "" : "s"}, ${fmt(real.reduce((t, rt) => t + rt.routes.length, 0))} routes` : "";
     wrap.innerHTML = plan.routeTables.map(rt => {
       const bgpPill = rt.bgp === "Enabled" ? pill("BGP ✓ Enabled", "ok") : rt.bgp === "Disabled" ? pill("BGP ✕ Disabled", "neutral") : "";
+      const countPill = rt.name.startsWith("(") ? "" : pill(`${rt.routes.length} route${rt.routes.length === 1 ? "" : "s"}`, "neutral");
       const body = rt.routes.length
         ? tbl(["Route", "Address Prefix", "Next Hop Type", "Next Hop"],
             rt.routes.map(r => `<tr><td>${esc(r.name)}</td><td class="mono">${esc(r.prefix)}</td><td>${esc(r.type)}</td><td class="mono">${esc(r.nextHop)}</td></tr>`).join(""))
         : "";
-      return `<details class="block" open><summary><svg class="chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>${esc(rt.name)}<span class="sum-sub">${esc(rt.appliesTo)}</span>${bgpPill}</summary><div class="block-body">${body}${rt.note ? `<p class="hint">${noteHtml(rt.note)}</p>` : ""}</div></details>`;
+      return `<details class="block"${blockAttrs("rt:" + rt.name)}><summary>${CHEV}${esc(rt.name)}<span class="sum-sub">${esc(rt.appliesTo)}</span>${countPill}${bgpPill}</summary><div class="block-body">${body}${rt.note ? `<p class="hint">${noteHtml(rt.note)}</p>` : ""}</div></details>`;
     }).join("");
 
     $("#bgp-table").innerHTML = plan.bgpRows.length
@@ -657,6 +872,7 @@
 
   function renderNsgs() {
     const wrap = $("#nsg-list");
+    $("#nsg-count").textContent = plan.nsgs.length ? `${plan.nsgs.length} NSG${plan.nsgs.length === 1 ? "" : "s"}, ${fmt(plan.nsgs.reduce((t, x) => t + x.rules.length, 0))} rules` : "";
     if (!plan.nsgs.length) {
       wrap.innerHTML = `<div class="panel"><p class="hint">No NSGs generated, enable hub services or spokes.</p></div>`;
     } else {
@@ -667,11 +883,11 @@
           ? `<p class="hint" style="margin:8px 0 4px"><b>${label}</b></p>` + tbl(["Pri", "Name", "Source", "Destination", "Ports", "Proto", "Action"],
               rules.map(r => `<tr><td class="mono">${r.prio}</td><td>${esc(r.name)}</td><td class="mono">${esc(r.src)}</td><td class="mono">${esc(r.dst)}</td><td class="mono">${esc(r.port)}</td><td>${esc(r.proto)}</td><td>${r.action === "Deny" ? pill("Deny", "err") : pill("Allow", "ok")}</td></tr>`).join(""))
           : "";
-        return `<details class="block"${n.required ? " open" : ""}><summary><svg class="chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>${esc(n.name)}<span class="sum-sub">${esc(n.appliesTo)}</span>${n.required ? pill("required", "info") : ""}</summary><div class="block-body">${sec("Inbound", inbound)}${sec("Outbound", outbound)}${n.note ? `<p class="hint">${noteHtml(n.note)}</p>` : ""}</div></details>`;
+        return `<details class="block"${blockAttrs("nsg:" + n.name)}><summary>${CHEV}${esc(n.name)}<span class="sum-sub">${esc(n.appliesTo)}</span>${pill(`${n.rules.length} rules`, "neutral")}${n.required ? pill("required", "info") : ""}</summary><div class="block-body">${sec("Inbound", inbound)}${sec("Outbound", outbound)}${n.note ? `<p class="hint">${noteHtml(n.note)}</p>` : ""}</div></details>`;
       }).join("");
     }
     $("#asg-table").innerHTML = tbl(["ASG", "Purpose", "Example members"],
-      plan.asgs.map(a => `<tr><td class="mono">${esc(a.name)}</td><td>${esc(a.purpose)}</td><td class="muted">${esc(a.members)}</td></tr>`).join("")) +
+      plan.asgs.map(x => `<tr><td class="mono">${esc(x.name)}</td><td>${esc(x.purpose)}</td><td class="muted">${esc(x.members)}</td></tr>`).join("")) +
       `<p class="hint" style="margin-top:6px">ASGs give dynamic membership and self-documenting rules; same region as the NIC, no cross-VNet mixing in a single rule (Section 10).</p>`;
   }
 
@@ -904,11 +1120,12 @@
       try {
         const data = JSON.parse(rd.result);
         if (!data || !data.state || !data.state.azure) throw new Error("not a designer file");
-        state = normalizeLegacy(Object.assign(E.defaultState(), data.state));
-        state.onprem = Array.isArray(data.state.onprem) ? data.state.onprem : [];
-        writeInputs();
-        recompute();
-        toast(`Loaded ${f.name}`);
+        withUndo(`Loaded ${f.name}`, () => {
+          state = normalizeLegacy(Object.assign(E.defaultState(), data.state));
+          state.onprem = Array.isArray(data.state.onprem) ? data.state.onprem : [];
+          writeInputs();
+          recompute();
+        });
       } catch (err) {
         toast("Could not load: " + err.message);
       }
@@ -917,43 +1134,167 @@
     rd.readAsText(f);
   });
   $("#btn-reset").addEventListener("click", () => {
-    state = E.defaultState();
-    diagramExpanded = false;
-    writeInputs();
-    recompute();
-    toast(`Reset to v${V.ipPlan} reference defaults`);
-  });
-
-  /* ───────────────────────── tabs ───────────────────────────── */
-  $$(".tab").forEach(btn => {
-    btn.addEventListener("click", () => {
-      $$(".tab").forEach(b => { b.classList.toggle("active", b === btn); b.setAttribute("aria-selected", b === btn ? "true" : "false"); });
-      $$("[role=tabpanel]").forEach(p => p.hidden = p.id !== btn.getAttribute("aria-controls"));
+    withUndo(`Reset to v${V.ipPlan} reference defaults`, () => {
+      state = E.defaultState();
+      diagramExpanded = false;
+      spokeFilter = ""; $("#spoke-filter").value = "";
+      writeInputs();
+      recompute();
     });
   });
 
-  /* ─────────────────────── recompute ────────────────────────── */
-  function recompute() {
+  /* ───────────────────────── tabs ─────────────────────────────
+     Only the visible tab is rendered; the others are marked dirty
+     and rendered when opened. The active tab lives in the URL hash. */
+  const TABS = ["overview", "plan", "routing", "security", "ops", "export"];
+  const RENDER = {
+    overview: () => { renderSummary(); renderDiagram(); renderCapacity(); },
+    plan:     () => { renderMaster(); renderHub(); renderSpokes(); },
+    routing:  () => { renderRoutes(); },
+    security: () => { renderNsgs(); },
+    ops:      () => { renderOps(); },
+    export:   () => {},
+  };
+  const dirty = {};
+  let activeTab = "overview";
+  function renderTab(id) {
+    if (!plan || !plan.ok || !dirty[id]) return;
+    RENDER[id]();
+    dirty[id] = false;
+  }
+  function selectTab(id, opts) {
+    if (!TABS.includes(id)) id = "overview";
+    activeTab = id;
+    $$(".tab").forEach(b => {
+      const on = b.id === `tabbtn-${id}`;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+      b.tabIndex = on ? 0 : -1;
+    });
+    $$("[role=tabpanel]").forEach(p => { p.hidden = p.id !== `tab-${id}`; });
+    renderTab(id);
+    const btn = $(`#tabbtn-${id}`);
+    if (opts && opts.focus) btn.focus();
+    if (btn.scrollIntoView) btn.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (!opts || opts.hash !== false) { try { history.replaceState(null, "", `#${id}`); } catch (e) { /* file:// */ } }
+  }
+  $$(".tab").forEach(btn => btn.addEventListener("click", () => selectTab(btn.id.replace("tabbtn-", ""))));
+  $(".tabs").addEventListener("keydown", (ev) => {
+    const i = TABS.indexOf(activeTab);
+    const next = ev.key === "ArrowRight" ? TABS[(i + 1) % TABS.length]
+      : ev.key === "ArrowLeft" ? TABS[(i - 1 + TABS.length) % TABS.length]
+      : ev.key === "Home" ? TABS[0] : ev.key === "End" ? TABS[TABS.length - 1] : null;
+    if (!next) return;
+    ev.preventDefault();
+    selectTab(next, { focus: true });
+  });
+  window.addEventListener("hashchange", () => selectTab(location.hash.slice(1), { hash: false }));
+
+  /* ───────────────────── input steps (accordion) ────────────── */
+  function openStep(name) {
+    ui.step = name || "";
+    saveUi();
+    $$(".step").forEach(st => {
+      const open = st.dataset.step === ui.step;
+      st.classList.toggle("open", open);
+      st.querySelector(".step-head").setAttribute("aria-expanded", open ? "true" : "false");
+      st.querySelector(".step-body").hidden = !open;
+    });
+  }
+  $$(".step-head").forEach(hd => hd.addEventListener("click", () => {
+    const name = hd.closest(".step").dataset.step;
+    openStep(ui.step === name ? "" : name);
+  }));
+  function syncSteps() {
+    const eff = (plan && plan.mode) || state.azure.mode;
+    const nOn = (state.onprem || []).filter(o => (o.cidr || "").trim()).length;
+    $("#sum-network").textContent = [state.azure.cidr.trim() || "no supernet", state.azure.region || "", eff === "auto" ? "Auto" : "Reference", `${nOn} on-prem`].filter(Boolean).join(" · ");
+    const archName = { dual: "Dual NVA tier", single: "Single NVA tier", azfw: "Azure Firewall", none: "No inspection" }[state.security.arch] || "";
+    const hyb = [state.connectivity.expressRoute && "ER", state.connectivity.vpn && "VPN"].filter(Boolean).join(" + ") || "no gateway";
+    const svcOn = Object.values(state.services).filter(Boolean).length;
+    $("#sum-hub").textContent = `${archName} · ${hyb} · ${svcOn} services`;
+    const nSp = (state.spokes || []).filter(s => String(s.name || "").trim()).length;
+    $("#sum-workloads").textContent = `${nSp} spoke${nSp === 1 ? "" : "s"}`;
+    const worst = {};
+    plan.msgs.forEach(m => {
+      const t = fieldTarget(m.field);
+      if (!t || m.level === "info") return;
+      if (m.level === "err" || !worst[t.step]) worst[t.step] = m.level;
+    });
+    $$(".step").forEach(st => {
+      st.classList.toggle("has-err", worst[st.dataset.step] === "err");
+      st.classList.toggle("has-warn", worst[st.dataset.step] === "warn");
+    });
+  }
+
+  /* ─────────── inspection: basic view vs advanced options ─────── */
+  function advancedInUse() {
+    const s = state.security;
+    if (!(s.arch === "dual" || s.arch === "single")) return false;
+    const tierAdv = (t) => !!t && Array.isArray(t.groups) && (t.groups.length > 1 ||
+      t.groups.some(g => (g.name || "").trim() || g.standalone || (g.names || []).some(x => (x || "").trim())));
+    return tierAdv(s.ns) || (s.arch === "dual" && tierAdv(s.ew)) || !!s.azfwAdd || s.azfwReserve === false;
+  }
+  function syncAdvanced() {
+    const inUse = advancedInUse();
+    const show = ui.advanced || inUse;
+    const nva = state.security.arch === "dual" || state.security.arch === "single";
+    $("#card-security").classList.toggle("show-adv", show);
+    const btn = $("#sec-adv-toggle");
+    btn.hidden = !nva;
+    btn.disabled = inUse;
+    btn.setAttribute("aria-expanded", show ? "true" : "false");
+    btn.querySelector("span").textContent = inUse ? "Advanced options are in use"
+      : show ? "Hide advanced options" : "Advanced: chains, naming, Azure Firewall chaining";
+  }
+  $("#sec-adv-toggle").addEventListener("click", () => { ui.advanced = !ui.advanced; saveUi(); syncAdvanced(); });
+
+  /* ─────────── phones / tablets: inputs or design, one at a time ── */
+  function setView(v) {
+    const next = v === "results" ? "results" : "config";
+    const changed = ui.view !== next;
+    ui.view = next;
+    $("#layout").dataset.view = next;
+    $$(".viewbar-btn").forEach(b => {
+      const on = b.dataset.view === next;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    if (changed && getComputedStyle($("#viewbar")).display !== "none") window.scrollTo(0, 0);
+  }
+  $$(".viewbar-btn").forEach(b => b.addEventListener("click", () => setView(b.dataset.view)));
+  // "Skip to results" must also work when the results pane is the hidden one
+  $(".skip-link").addEventListener("click", () => setView("results"));
+
+  /* ─────────────────────── recompute ──────────────────────────
+     The engine and the input-side feedback always run at once (about a
+     millisecond). Rendering the results is the expensive part: only the
+     visible tab is drawn, and while typing it is debounced.            */
+  function renderResults() {
+    if (plan.ok) { renderTab(activeTab); return; }
+    const placeholder = `<p class="hint err">Fix the configuration errors to generate the design.</p>`;
+    $("#summary-cards").innerHTML = ""; $("#diagram").innerHTML = placeholder;
+    $("#capacity").innerHTML = ""; $("#master-plan").innerHTML = placeholder;
+    $("#hub-plan").innerHTML = ""; $("#spoke-plan").innerHTML = "";
+    $("#route-tables").innerHTML = placeholder; $("#bgp-table").innerHTML = "";
+    $("#nsg-list").innerHTML = placeholder; $("#asg-table").innerHTML = "";
+    $("#peering").innerHTML = placeholder; $("#dns-pe").innerHTML = "";
+    $("#rt-count").textContent = ""; $("#nsg-count").textContent = "";
+  }
+  const renderResultsSoon = debounce(() => renderResults(), 120);
+
+  function recompute(immediate) {
     readStaticInputs();
     plan = E.buildPlan(state);
     syncConfigVisibility();
-    renderWarnings();
-    if (plan.ok) {
-      renderSummary(); renderDiagram(); renderCapacity();
-      renderMaster(); renderHub(); renderSpokes();
-      renderRoutes(); renderNsgs(); renderOps();
-      renderPoolMeters();
-    } else {
-      const placeholder = `<p class="hint err">Fix the configuration errors to generate the design.</p>`;
-      $("#summary-cards").innerHTML = ""; $("#diagram").innerHTML = placeholder;
-      $("#capacity").innerHTML = ""; $("#master-plan").innerHTML = placeholder;
-      $("#hub-plan").innerHTML = ""; $("#spoke-plan").innerHTML = "";
-      $("#route-tables").innerHTML = placeholder; $("#bgp-table").innerHTML = "";
-      $("#nsg-list").innerHTML = placeholder; $("#asg-table").innerHTML = "";
-      $("#peering").innerHTML = placeholder; $("#dns-pe").innerHTML = "";
-      $("#pool-meters").innerHTML = "";
-    }
+    syncAdvanced();
+    renderHealth();
+    syncSteps();
+    syncRowFeedback();
+    renderPoolMeters();
     syncExportGate();
+    TABS.forEach(t => { dirty[t] = true; });
+    if (immediate === false) renderResultsSoon(); else renderResults();
     try { localStorage.setItem(LS_STATE, JSON.stringify(state)); } catch (e) {}
   }
 
@@ -970,16 +1311,19 @@
     if (gate) {
       gate.hidden = !blocked;
       gate.textContent = blocked
-        ? `Reports are locked: fix ${errs || "the"} configuration error${errs === 1 ? "" : "s"} listed at the top first. The design file (.json) can still be saved.`
+        ? `Reports are locked: fix ${errs || "the"} configuration error${errs === 1 ? "" : "s"} first (open the status chip above for the list). The design file (.json) can still be saved.`
         : "";
     }
     const tabBtn = $("#tabbtn-export");
     if (tabBtn) tabBtn.classList.toggle("has-error", blocked);
   }
 
-  // bind every static input (dynamic rows bind their own listeners)
+  // bind every static input (dynamic rows bind their own listeners);
+  // typing is debounced on the results side, clicks render at once
   $$(".config input, .config select").forEach(el => {
-    el.addEventListener(el.tagName === "SELECT" ? "change" : (el.type === "text" || el.type === "number" ? "input" : "change"), recompute);
+    if (el.id === "spoke-filter") return;                       // filters the list, not the design
+    const typing = el.tagName !== "SELECT" && (el.type === "text" || el.type === "number");
+    el.addEventListener(typing ? "input" : "change", () => recompute(typing ? false : undefined));
   });
 
   /* ─────────────────────── boot ─────────────────────────────── */
@@ -1007,5 +1351,8 @@
     }
   } catch (e) { /* ignore corrupt saves */ }
   writeInputs();
+  openStep(["network", "hub", "workloads"].includes(ui.step) ? ui.step : (ui.step === "" ? "" : "network"));
+  setView("config");
+  selectTab(location.hash.slice(1) || "overview", { hash: false });
   recompute();
 }());
