@@ -1,7 +1,7 @@
 # Azure Landing Zone – IP Addressing Scheme & Network Security Design
 
 ## Document Control
-- **Version:** 6.2
+- **Version:** 6.3
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -131,8 +131,8 @@ Platform VNets peer to the hub with the same flags as a spoke (Section 4.3) and 
 | Subnet-NS-Internal | `10.0.3.0/24` | 251 | North-South NVA internal NICs | RT-NS-Internal | NSG-NS-Internal |
 | Subnet-EW-External | `10.0.4.0/24` | 251 | East-West NVA external NICs | RT-EW-External | NSG-EW-External |
 | Subnet-EW-Internal | `10.0.5.0/24` | 251 | East-West NVA internal NICs (+ Transit ILB VIP) | RT-EW-Internal | NSG-EW-Internal |
-| Subnet-Reserved-Hub | `10.0.6.0/24` | 251 | Reserved | - | - |
-| Subnet-NVA-Management | `10.0.7.0/24` | 251 | NVA management interfaces | RT-NVA-Mgmt | NSG-NVA-Mgmt |
+| Subnet-Reserved-Hub, or Subnet-NVA-Management-EW | `10.0.6.0/24` | 251 | Reserved. With **management subnet per tier**: East-West NVA management interfaces | - or RT-NVA-Mgmt | - or NSG-NVA-Mgmt |
+| Subnet-NVA-Management | `10.0.7.0/24` | 251 | NVA management interfaces (North-South only, with a subnet per tier) | RT-NVA-Mgmt | NSG-NVA-Mgmt |
 
 > **Nothing but connectivity**: the hub holds no workload and no private endpoint. Every anchor above is fixed whether or not the component is deployed; a subnet whose component is off is shown as reserved. The NVA subnets exist only with an NVA architecture; an Azure Firewall hub uses `AzureFirewallSubnet` instead.
 
@@ -296,6 +296,21 @@ No planned subnet moved. What changed:
 
 A design saved with 6.1 opens in 6.2 and is re-planned by these rules; AzIP-Ranger says so once.
 
+#### 3.4.6 Revision 6.3 against 6.2
+
+No planned subnet moved. What changed:
+
+| Area | 6.2 | 6.3 |
+|---|---|---|
+| Inbound through the NVAs | One hop: the Internet-side hop, or one dedicated group | A **path of its own**, any number of hops, sharing groups with the outbound chain or not (Section 19.6) |
+| Direction of a North-South group | Chain, inbound, proxy; inbound by a tier option | **Both**, outbound only, inbound only, proxy; the tier option is gone |
+| A new NVA design | Outbound only, Internet-facing NSG closed | **Both directions** on the one group: the load-balancer sandwich, with `ELB-NS-Inbound` |
+| Azure Firewall architecture | No inbound shown | Inbound is the firewall's own DNAT |
+| Inbound-only groups | In hop 1's subnet | Own `/24` each, `Subnet-NS-Inbound-<n>`, once the inbound path has two hops or more |
+| NVA management | One subnet | One subnet, or **one per tier**: `Subnet-NVA-Management-EW` on `10.0.6.0/24` |
+
+A 6.2 design keeps what it planned: a group in the chain stays outbound only, and a design that had ticked *publish inbound* gives both directions to its Internet-side hop.
+
 ## 4. Application Landing Zones (Spokes) (`10.4.0.0/14`)
 
 ### 4.1 Spoke Allocation
@@ -409,7 +424,7 @@ Address allocation is an **API-driven step inside subscription vending**, not a 
 
 > **Critical**: All ILBs must use **Standard SKU** with **HA Ports** enabled for symmetric flow handling.
 
-> **Internet inbound**: an **internal** load balancer cannot terminate Internet-initiated traffic, so inbound never uses the VIPs above. It enters in one of three ways. **(a) Online spokes**: an **Application Gateway (WAF)** inside the owning spoke, with **Azure Front Door** in front for global entry. This is the CAF path for HTTP(S), **never a shared gateway in the hub**, per the CAF [traditional-topology](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/traditional-azure-networking-topology) rule (the Online-spoke pattern, Section 1.2.2). **(b) Through the North-South NVAs**, when the design says so: a **public Standard Load Balancer**, `ELB-NS-Inbound` (`lbe-ns-inbound-<region>`), in front of the external NICs of the group that receives inbound, with one rule per published port (HA ports exist only on internal load balancers). The NVA applies DNAT, and SNAT to its internal NIC, so the workload's reply returns to the same instance, which answers through the load balancer ([HA NVA guide](https://learn.microsoft.com/azure/architecture/networking/guide/network-virtual-appliance-high-availability)). The receiving group is either the **Internet-side hop** of the outbound chain, one firewall set for both directions, or a **dedicated inbound group** outside that chain, which keeps inbound load away from outbound and east-west traffic (Section 19.4). **(c) Azure Firewall**: DNAT rules on its public IP. **Nothing is published through the hub by default**, and `NSG-NS-External` then lets nothing in (Section 9.2). `10.0.2.100` stays unassigned.
+> **Internet inbound**: an **internal** load balancer cannot terminate Internet-initiated traffic, so inbound never enters through the VIPs above. It enters in one of three ways. **(a) Online spokes**: an **Application Gateway (WAF)** inside the owning spoke, with **Azure Front Door** in front for global entry. This is the CAF path for HTTP(S), **never a shared gateway in the hub**, per the CAF [traditional-topology](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/ready/azure-best-practices/traditional-azure-networking-topology) rule (the Online-spoke pattern, Section 1.2.2). **(b) Through the North-South NVAs**: a **public Standard Load Balancer**, `ELB-NS-Inbound` (`lbe-ns-inbound-<region>`), in front of the external NICs of **inbound hop 1**, with one rule per published port (HA ports exist only on internal load balancers). From there inbound follows its own path, one hop or several, through the same groups as outbound or through others (Section 19.6). A new NVA design gives both directions to its one group, Microsoft's load-balancer pattern ([HA NVA guide](https://learn.microsoft.com/azure/architecture/networking/guide/network-virtual-appliance-high-availability)). **(c) Azure Firewall**: DNAT rules on its public IP, in the Azure Firewall architecture and wherever a chained firewall is the Internet-side element. `NSG-NS-External` lets nothing in while no group takes inbound (Section 9.2). `10.0.2.100` stays unassigned.
 
 > **Single East-West entry point**: `ILB-EW-Inspection` (`10.0.5.100`) is the **single entry point** for all East-West inspection. All spoke, platform, and NS-internal traffic routes to this ILB. EW NVA external NICs (Subnet-EW-External) are retained for management plane and future expansion but carry no data plane traffic in this design.
 
@@ -437,6 +452,8 @@ A North-South NVA is inserted as a **"sandwich"**: Internet-facing traffic arriv
 | **Management** | `Subnet-NVA-Management` (`10.0.7.0/24`) | **Admin / out-of-band**: never the data path | **No inspected data.** Admin SSH/HTTPS consoles, vendor licensing & update calls, config sync and HA heartbeat. | `RT-NVA-Mgmt` (Section 7.7) | `NSG-NVA-Mgmt`, inbound 22/443 **only** from jump servers + on-prem admin ranges; nothing from spokes. | (a) You can still reach the appliance to **fix it when data-plane routing is broken**; (b) least privilege, admin access is scoped to known sources, not the workload fabric; (c) a data-plane NSG/RT change can't accidentally **lock you out**; (d) clean audit separation of control traffic from inspected traffic. |
 
 > **One-line mental model**: **External = the dirty/edge side · Internal = the clean/VNet side the landing zone routes *to* · Management = the out-of-band door you keep your own key to.** The same three-arm split repeats for every chained group (Section 19): each group's own Internal subnet hosts its VIP, while all groups share the one Management subnet (a static-NIC budget check keeps it inside the /24, Section 19.2/Section 24).
+
+> **One management subnet or one per tier**: by default every NVA is managed from `Subnet-NVA-Management`. With **management subnet per tier**, North-South appliances keep it and East-West appliances move to `Subnet-NVA-Management-EW` (`10.0.6.0/24`, the reserved hub subnet). Both use `RT-NVA-Mgmt` and the rules of `NSG-NVA-Mgmt`, and neither subnet is admitted to the other, so the management plane of one tier cannot reach the other's. `RT-GatewaySubnet` and the platform route tables then carry `To-NVA-Mgmt-EW` beside `To-NVA-Mgmt`. The single tier has one tier and therefore one management subnet.
 
 > **Single-arm East-West (option)**: East-West traffic never uses the external arm in this design: it enters and leaves through the internal NIC behind `ILB-EW-Inspection` (HA ports), which is the Microsoft HA-NVA pattern for lateral inspection. The option drops the external NIC, `Subnet-EW-External`, `RT-EW-External` and `NSG-EW-External`. In the reference layout `10.0.4.0/24` stays reserved, so `Subnet-EW-Internal` and its VIP `10.0.5.100` do not move; Auto mode does not allocate the `/24` at all. Routing on the data path is identical with and without the arm. A chained East-West tier keeps `Subnet-EW-Forward` for group 1. Use it only when the appliance image and licence support a single data interface; North-South always keeps both arms. This closes deviation D-5 where it is used.
 
@@ -738,7 +755,7 @@ One table per selected platform VNet, applied to every subnet of that VNet. Show
 | 150 | AllowAzureLoadBalancer | Inbound | AzureLoadBalancer | Any | Any | Any | Allow |
 | 4096 | DenyAllInbound | Inbound | Any | Any | Any | Any | Deny |
 
-> **Closed unless inbound is published**: rules 100 to 150 exist only while Internet inbound is published through these NVAs with `ELB-NS-Inbound` (Section 5). Keep only the ports the NVAs actually terminate, one per load-balancing rule; HTTP(S) applications belong behind the Application Gateway of an Online spoke. Without that load balancer the NSG holds `DenyAllInbound` alone: replies to outbound flows return on flow state.
+> **Closed unless a group takes inbound**: rules 100 to 150 exist only while the tier has an inbound path, which brings `ELB-NS-Inbound` (Section 5). Keep only the ports the NVAs actually terminate, one per load-balancing rule; HTTP(S) applications belong behind the Application Gateway of an Online spoke. With every group outbound only, the NSG holds `DenyAllInbound` alone: replies to outbound flows return on flow state.
 
 > **No on-prem inbound rule**: per the traffic flow in Section 13.3, on-premises traffic arrives at the GatewaySubnet and is routed via `RT-GatewaySubnet` directly to `ILB-EW-Inspection`, it never reaches `Subnet-NS-External`. An `AllowVPN-Inbound` rule sourced from on-prem here would be dead weight and would create a misleading impression that on-prem traffic could enter via this path.
 
@@ -1123,7 +1140,7 @@ Each inspection tier (North-South, East-West, or the single combined tier) holds
 | Hop 1 | Keeps the anchor wherever it stands in the list: `ILB-NS-Outbound = <NS-internal>.100`, `ILB-EW-Inspection = <EW-internal>.100`, `ILB-FW-Inspection` for the single tier. |
 | Segment subnets | **Each chained group i ≥ 2 owns a dedicated /24 internal subnet** (`Subnet-<tier>-Internal-i`, allocated from `10.0.8.0/24` upward, Section 3.1) with its VIP at that subnet's `.100` (`ILB-<TIER>-Hop<i>`, or `ILB-<TIER>-<Name>` for a named group; with CAF names `lbi-<tier>-hop<i>-<region>`). A chained East-West/single tier adds **one** `Subnet-EW-Forward`/`Subnet-FW-Forward` hosting group 1's forward NICs. Proxy and inbound groups stay in hop 1's subnet; proxies take the VIP ladder (`.101+`), inbound groups need no VIP. |
 | Forwarding contract | **Segment i → i+1 steering is a per-subnet UDR**, not appliance configuration: NS segments carry `0.0.0.0/0 → <next hop>`; EW/single segments carry the lateral prefix set (one exact route per spoke + Shared /19 + Management /19 + Hub-PE /24 + NVA-Mgmt /24 + on-prem) → `<next hop>` (Section 19.5). The **last** group egresses normally (NS: external NICs → Internet; EW: Virtual Network to destination, BGP on for on-prem). **Why**: Azure forwards on the destination IP against the subnet's effective routes, a guest-OS next hop pointing at a VIP in the *same* subnet is **not honored** ([route selection](https://learn.microsoft.com/azure/virtual-network/virtual-networks-udr-overview#how-azure-selects-routes-for-traffic-routing)), and Microsoft's UDR guidance requires an NVA to sit in a **different subnet** than the resources routed through it. |
-| Internet-facing NICs | On the North-South and single tiers **only the last hop has a NIC in the external subnet**: it is the egress hop. Earlier hops forward from their internal NIC through their own subnet's route table, so they are single-arm and cannot reach the Internet past the hops after them. Inbound and proxy groups have external NICs too. When an Azure Firewall holds the last chain slot, no NVA group has one. |
+| Internet-facing NICs | On the North-South and single tiers a group has a NIC in the external subnet only if it talks to the Internet: the **last outbound hop** (egress), **inbound hop 1** (behind the public load balancer) and a proxy. Every other hop forwards from its internal NIC through its own subnet's route table, so it is single-arm and cannot reach the Internet past the hops after it. When an Azure Firewall holds the last chain slot, no NVA group egresses. |
 | Symmetry | **Every group SNATs to the NIC it forwards from.** Each chain segment then satisfies the Section 6.7 invariant independently (both directions of each segment traverse the same ILB/instance), so returns retrace the chain hop-by-hop; a spoke reaches each NVA's SNAT address over the peering system route, because no spoke route covers the hub (Section 7.1). A group that does not SNAT breaks its segment's state table, hard requirement, identical in spirit to Section 6.5. |
 
 ### 19.2 Address law per segment subnet 
@@ -1159,19 +1176,20 @@ Per the [HA-NVA guide](https://learn.microsoft.com/azure/architecture/networking
 2. Every chain hop adds latency, an ILB, and an operational failure domain. If two groups run the **same** vendor/function, merge them into one group (scale instances instead).
 3. **Azure Firewall + NVA** is already covered as a 2-element chain (Section 20), don't model the firewall as an NVA group.
 
-### 19.4 Groups outside the chain: proxy and inbound
+### 19.4 Directions of a group: both, outbound, inbound, proxy
 
-A group has one of three roles.
+A North-South group has one of four directions. East-West groups are in the chain or outside it.
 
 | Role | In the chain | Fronted by | Reached by |
 |---|---|---|---|
-| **Chain** (default) | Yes, as a hop | Internal load balancer, HA ports | Route tables: hop 1 from workloads, each later hop from the hop before it |
+| **Both** (default for a new North-South group) | Yes, as a hop | Internal load balancer, HA ports; the public one too when it is inbound hop 1 | Route tables in both directions: outbound from the hop before it, inbound from the inbound hop before it |
+| **Outbound only** (the chain; default for East-West) | Yes, as a hop | Internal load balancer, HA ports | Route tables: hop 1 from workloads, each later hop from the hop before it |
 | **Proxy** | No | Internal load balancer on the VIP ladder (`.101+`) | Its clients, directly: an **explicit forward proxy** that browsers or PAC files address on its port. It then egresses through the chain or its own public IP, per its configuration |
-| **Inbound** (North-South and single tier) | No | **Public** load balancer `ELB-NS-Inbound` | The Internet, on the published ports |
+| **Inbound only** (North-South and single tier) | No, a hop of the inbound path | **Public** load balancer `ELB-NS-Inbound` as inbound hop 1, an internal one after that | The Internet on the published ports, or the inbound hop before it |
 
-A proxy or inbound group keeps its name, its instances or scale set and its capacity in hop 1's subnet, and **no UDR ever points at it**. An inbound group has no internal load balancer and no VIP: it applies DNAT, and SNAT to its internal NIC; the workload replies to that NIC over the peering, and the instance answers through the public load balancer (Section 5). Rules: at least **one chained group per tier**; groups outside the chain do not shift Azure Firewall chain slots; capacity math counts them normally; East-West has no Internet side and therefore no inbound role. Designs saved before revision 6.2 call a proxy group "standalone".
+A proxy keeps its name, its instances or scale set and its capacity in hop 1's subnet, and **no UDR ever points at it**. A lone inbound-only group lives there too; in a longer inbound path each inbound-only group has its own subnet (Section 19.6). Rules: at least **one chained group per tier**; groups outside the chain do not shift Azure Firewall chain slots; capacity math counts them normally; East-West has no Internet side and therefore no inbound direction. Designs saved before revision 6.2 call a proxy group "standalone".
 
-**Shared or dedicated inbound**: Microsoft's load-balancer pattern for NVAs puts a public load balancer (inbound) and an internal one (outbound, east-west) in front of the same appliances ([HA NVA guide](https://learn.microsoft.com/azure/architecture/networking/guide/network-virtual-appliance-high-availability)). That shared set suits a small estate: tick the inbound option and the Internet-side hop receives it. A **dedicated inbound group** takes inbound instead, so its load and its exposure stay away from outbound and east-west traffic. In a chain, shared inbound crosses the Internet-side hop only, never the whole outbound chain.
+**Shared or separate inbound**: Microsoft's load-balancer pattern for NVAs puts a public load balancer (inbound) and an internal one (outbound, east-west) in front of the same appliances ([HA NVA guide](https://learn.microsoft.com/azure/architecture/networking/guide/network-virtual-appliance-high-availability)). That is the default here, and it suits a small estate. Firewall vendors describe the same choice at scale: one common set for every flow, or a set dedicated to inbound so that inbound load and exposure stay away from outbound and east-west traffic. Section 19.6 covers the paths in between, where some hops are shared and some are not.
 
 ### 19.5 Chain-segment route tables (normative)
 
@@ -1187,8 +1205,42 @@ For a tier with chained elements `E1 … En` (NVA groups and, optionally, one Az
 | `Subnet-EW-Internal-i` (mid segments) | `RT-EW-Internal-i` | lateral set → `hop(E[i+1])` | Disabled |
 | `Subnet-EW-Internal-n` (last) | `RT-EW-Internal-n` | `To-Spokes (VN)`, `To-Hub (VN)`, delivers via peering | Enabled |
 | `AzureFirewallSubnet` (firewall slot, non-last) | `RT-AzureFirewallSubnet` | NS chain: `0.0.0.0/0 → hop(next)`; EW/single chain: lateral set (+ `0.0.0.0/0` on the single tier) → `hop(next)` | Disabled |
+| `Subnet-NS-Inbound-n` (inbound-only group) | `RT-NS-Inbound-n` | one exact route per spoke and platform VNet → `hop(next inbound)`; **empty** for the last inbound hop | Disabled |
+| `Subnet-NS-Internal-i` of a hop that serves both directions | `RT-NS-Internal-i` | its outbound default route, plus the same per-VNet routes → `hop(next inbound)` unless it is the last inbound hop | Disabled |
 
 Design rationale: only group 1 both **forwards** spoke-destined traffic (to E2) and **delivers** toward spoke clients (returns), those two intents collide on one subnet, hence the dedicated forward subnet on the EW/single tier. Mid segments never deliver to clients; the last segment never forwards, both are single-subnet. Returns between segments target NVA NIC addresses (hub-internal) and ride system routes plus NSG flow state; returns to workloads ride the spoke RTs' `To-NVA-Internal-Direct` exemptions (Section 7.1).
+
+### 19.6 The inbound path
+
+Inbound is a chain of its own. The North-South list runs from the **workload side** (first) to the **Internet side** (last). Outbound hops are numbered down the list, inbound hops up it, so **inbound hop 1 is the inbound group nearest the Internet**. A group that serves both directions is crossed by the two paths in opposite order, as a layer between workloads and the Internet is.
+
+Example: inbound A → B → C → D and outbound E → B → F, with B shared. The list is D, C, E, B, F, A.
+
+| Group | Direction | Outbound hop | Inbound hop | Subnet | Receives through |
+|---|---|---|---|---|---|
+| D | Inbound only | - | 4, delivers | `Subnet-NS-Inbound-3` | `ILB-NS-D` |
+| C | Inbound only | - | 3 | `Subnet-NS-Inbound-2` | `ILB-NS-C` |
+| E | Outbound only | 1 | - | `Subnet-NS-Internal` | `ILB-NS-Outbound` |
+| B | Both | 2 | 2 | `Subnet-NS-Internal-2` | `ILB-NS-B`, in both directions |
+| F | Outbound only | 3, egress | - | `Subnet-NS-Internal-3` | `ILB-NS-F` |
+| A | Inbound only | - | 1, faces the Internet | `Subnet-NS-Inbound-1` | `ELB-NS-Inbound` (public) |
+
+| Property | Rule |
+|---|---|
+| Entry | The public load balancer fronts the external NICs of inbound hop 1 only. That hop applies DNAT. |
+| Forwarding | The same per-subnet mechanism as the outbound chain: the route table of each hop's subnet hands workload-bound traffic to the next inbound hop, **one exact route per spoke and platform VNet**, so each wins over its peering route. The last inbound hop has no such route and delivers over the peering. |
+| Symmetry | **Every hop source-NATs to the NIC it forwards from.** The workload answers the last hop's NIC, that hop answers the NIC before it, and so on back to hop 1, which answers through the public load balancer. No route is needed for the return: each reply is addressed to an interface inside the hub. |
+| Subnets | An inbound-only group gets its own `/24`, `Subnet-NS-Inbound-<n>` numbered along the inbound path, once the path has two hops or more; a lone inbound-only group stays in hop 1's subnet. A group that serves both directions uses its outbound subnet. |
+| Load balancers | Inbound hop 1: the public one. Every later inbound hop: an internal one with HA ports, at `.100` of its subnet. A shared hop uses the one internal load balancer for both directions. |
+| Route tables | `RT-NS-Inbound-<n>` for an inbound-only group's subnet. A shared hop's own table, `RT-NS-Internal-<i>`, carries its outbound default route **and** the inbound routes; they never collide, because one matches the Internet and the others match workload prefixes. |
+
+Three arrangements cannot be routed, and AzIP-Ranger refuses them with the way out:
+
+1. **Outbound hop 1 cannot hand inbound traffic on.** It returns outbound replies straight to the workloads, so its subnet cannot also route workload prefixes to another hop. It may serve inbound only as the **last** inbound hop. Move the inbound groups below it in the list, or make it outbound only.
+2. **In the single tier only the last hop may serve both directions**, and only as the last inbound hop: every earlier hop's route table already steers workload-bound traffic along the inspection chain. Inbound-only groups in front of it are fine.
+3. An inbound hop 1 that serves both directions **without being the last outbound hop** is allowed, with a warning: it faces the Internet for inbound, yet its own Internet-bound traffic must leave through its internal NIC toward the next outbound hop, or it would skip the hops after it.
+
+Where this comes from: Microsoft's NVA pattern is one hop in both directions ([HA NVA guide](https://learn.microsoft.com/azure/architecture/networking/guide/network-virtual-appliance-high-availability)). Its own layered inbound designs put a reverse proxy and a firewall in series, in either order, steering one into the other with a route on the first one's subnet ([Azure Firewall and Application Gateway](https://learn.microsoft.com/azure/architecture/example-scenario/gateway/firewall-application-gateway)), which is the mechanism used here hop by hop. A chain deeper than two or three hops adds a load balancer, a subnet and a failure domain per hop (Section 19.3).
 
 ---
 
@@ -1292,6 +1344,8 @@ Platform objects keep their standard identifiers (`RT-GatewaySubnet`, `NSG-Basti
 | NSG | `NSG-Bastion`, `NSG-EW-Internal` | `nsg-bastion-<region>`, `nsg-ew-internal-<region>` |
 | Internal load balancer | `ILB-NS-Outbound`, `ILB-EW-Inspection`, `ILB-NS-Hop2` | `lbi-ns-outbound-<region>`, `lbi-ew-inspection-<region>`, `lbi-ns-hop2-<region>` |
 | Public load balancer | `ELB-NS-Inbound` | `lbe-ns-inbound-<region>` |
+| Inbound-only subnet and its route table | `Subnet-NS-Inbound-1`, `RT-NS-Inbound-1` | `snet-ns-inbound-1`, `rt-ns-inbound-1-<region>` |
+| Second management subnet | `Subnet-NVA-Management-EW` | `snet-nva-management-ew` |
 | Subnet | `Subnet-NS-Internal`, `Subnet-DomainControllers` | `snet-ns-internal`, `snet-domain-controllers` |
 | ASG | `ASG-WebServers` | `asg-web-servers` |
 | Per-spoke template | `RT-Spoke-Workloads`, `NSG-Spoke-Web` | `rt-spoke-workloads`, `nsg-spoke-web` (no region: the deployed name is `rt-<spoke>-<env>-<region>`) |
