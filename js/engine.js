@@ -78,28 +78,58 @@
   const isOutRole = (r) => r === "chain" || r === "both";
   const isInRole = (r) => r === "inbound" || r === "both";
 
-  /** names and positions of a tier's groups, shared by the engine and the UI. The list runs
-      from the workload side (first) to the Internet side (last). Outbound hops are numbered
-      down the list; the inbound path runs the other way, so inbound hop 1 is the inbound
-      group nearest the Internet. An unnamed group is named after its job (hop 2, inbound,
-      proxy), so a name never depends on groups that do something else.                   */
+  /** the two paths of a tier, each with an order of its own.
+      Outbound: the groups in the chain, in list order, hop 1 on the workload side.
+      Inbound:  the groups on the inbound path, ordered by `inPos`, hop 1 on the Internet side.
+      A group on both paths can stand anywhere on each: two firewall layers are crossed
+      inner-then-outer going out and outer-then-inner coming in, and that is just two orders.
+      Returns the groups in display order (outbound hops, then inbound-only groups along the
+      inbound path, then proxies) with `inPos` renumbered 1..n.
+      A design saved with revision 6.3 has no `inPos`: there the inbound path ran up the list,
+      so the last inbound group in the list was inbound hop 1.                              */
+  function orderGroups(groups) {
+    const list = (groups || []).filter(Boolean);
+    const roleIn = (g) => isInRole(ROLES.includes(g.role) ? g.role : "chain");
+    const roleOut = (g) => isOutRole(ROLES.includes(g.role) ? g.role : g.standalone ? "proxy" : "chain");
+    const ins = list.filter(roleIn);
+    const pos = (g) => (Number.isFinite(+g.inPos) && +g.inPos > 0 ? +g.inPos : null);
+    const seq = ins.some(g => pos(g) !== null)
+      ? ins.map((g, i) => ({ g, i })).sort((a, b) => (pos(a.g) === null ? 1e9 : pos(a.g)) - (pos(b.g) === null ? 1e9 : pos(b.g)) || a.i - b.i).map(o => o.g)
+      : ins.slice().reverse();
+    seq.forEach((g, i) => { g.inPos = i + 1; });
+    list.forEach(g => { if (!roleIn(g)) delete g.inPos; });
+    return [...list.filter(roleOut), ...seq.filter(g => !roleOut(g)), ...list.filter(g => !roleOut(g) && !roleIn(g))];
+  }
+
+  /** names and positions of a tier's groups, shared by the engine and the UI. Outbound hops
+      are numbered in list order; inbound hops by `inPos` (see orderGroups). An unnamed group
+      is named after its job (hop 2, inbound, proxy), so a name never depends on groups that
+      do something else.                                                                    */
   function groupNames(key, label, groups) {
     const seen = {};
     const list = (groups || []).map(cfg => ({ cfg: cfg || {}, role: roleOf(cfg, key) }));
     const nChain = list.filter(x => isOutRole(x.role)).length;
-    const nIn = list.filter(x => isInRole(x.role)).length;
-    const nInOnly = list.filter(x => x.role === "inbound").length;
+    const ins = list.filter(x => isInRole(x.role));
+    const nIn = ins.length;
+    /* inbound order: by inPos when the design carries it, else up the list (revision 6.3) */
+    const pos = (x) => (Number.isFinite(+x.cfg.inPos) && +x.cfg.inPos > 0 ? +x.cfg.inPos : null);
+    const inSeq = ins.some(x => pos(x) !== null)
+      ? ins.map((x, i) => ({ x, i })).sort((a, b) => (pos(a.x) === null ? 1e9 : pos(a.x)) - (pos(b.x) === null ? 1e9 : pos(b.x)) || a.i - b.i).map(o => o.x)
+      : ins.slice().reverse();
+    inSeq.forEach((x, i) => { x.inIdx = i + 1; });
+    inSeq.filter(x => x.role === "inbound").forEach((x, i) => { x.inOnlyRank = i + 1; });   // along the inbound path
     const typedOf = (cfg) => typeof cfg.name === "string" ? cfg.name.trim() : "";
     /* unnamed inbound and proxy groups are numbered only when there are several of them */
-    const unnamed = (r) => list.filter(x => x.role === r && !typedOf(x.cfg)).length;
-    const nUnIn = unnamed("inbound"), nUnPx = unnamed("proxy");
-    let chained = 0, inSeen = 0, inOnly = 0, unIn = 0, unPx = 0;
-    return list.map(({ cfg, role }) => {
+    const unIn = inSeq.filter(x => x.role === "inbound" && !typedOf(x.cfg));
+    unIn.forEach((x, i) => { x.io = i + 1; });
+    const nUnIn = unIn.length, nUnPx = list.filter(x => x.role === "proxy" && !typedOf(x.cfg)).length;
+    let chained = 0, unPx = 0;
+    return list.map((x) => {
+      const { cfg, role } = x;
       const typed = typedOf(cfg);
       const chainIdx = isOutRole(role) ? ++chained : null;
-      const inIdx = isInRole(role) ? nIn - (inSeen++) : null;
-      const inOnlyIdx = role === "inbound" ? ++inOnly : 0;
-      const io = role === "inbound" && !typed ? ++unIn : 0, px = role === "proxy" && !typed ? ++unPx : 0;
+      const inIdx = isInRole(role) ? x.inIdx : null;
+      const io = x.io || 0, px = role === "proxy" && !typed ? ++unPx : 0;
       const dflt = role === "inbound" ? `${key}-inbound${io > 1 ? io : ""}` : role === "proxy" ? `${key}-proxy${px > 1 ? px : ""}`
         : chainIdx === 1 ? key : `${key}-hop${chainIdx}`;
       let group = slug(cfg.name, dflt);
@@ -108,7 +138,7 @@
       const display = typed || (role === "inbound" ? `${label} inbound${nUnIn > 1 ? " " + io : ""}`
         : role === "proxy" ? `${label} proxy${nUnPx > 1 ? " " + px : ""}`
         : nChain > 1 ? `${label} hop ${chainIdx}` : label);
-      return { group, display, role, chainIdx, nChain, inIdx, nIn, inOnlyIdx, nInOnly };
+      return { group, display, role, chainIdx, nChain, inIdx, nIn, inOnlyRank: x.inOnlyRank || 0 };
     });
   }
 
@@ -140,6 +170,7 @@
     o.names = Array.isArray(o.names) ? o.names.slice(0, VM_MAX).map(n => String(n || "").trim()) : [];
     o.role = ROLES.includes(o.role) ? o.role : (o.standalone ? "proxy" : "chain");   // older designs carry only `standalone`
     o.standalone = o.role === "inbound" || o.role === "proxy";    // not a hop of the tier's (outbound) chain
+    if (Number.isFinite(+o.inPos) && +o.inPos > 0) o.inPos = +o.inPos; else delete o.inPos;
     return o;
   }
 
@@ -148,7 +179,7 @@
       pre-v2 { nsCount / nsMode } shapes.                              */
   function normTier(cfg, legacyCount, legacyMode) {
     if (cfg && Array.isArray(cfg.groups) && cfg.groups.length) {
-      return { groups: cfg.groups.slice(0, 160).map(normGroup) };  // above the 155-VIP ladder, so buildTier's precise guards always report
+      return { groups: orderGroups(cfg.groups.slice(0, 160).map(normGroup)) };  // above the 155-VIP ladder, so buildTier's precise guards always report
     }
     if (cfg) return { groups: [normGroup(cfg)] };
     const g = normGroup({});
@@ -376,7 +407,7 @@
        Internet-side hop then takes both directions (unless a firewall closes the chain) */
     if (sec.nsInbound && !(chain && chain !== "ew" && chainPos === chainLast) && !nsCfg.groups.some(g => isInRole(g.role))) {
       const outs = nsCfg.groups.filter(g => g.role === "chain");
-      if (outs.length) outs[outs.length - 1].role = "both";
+      if (outs.length) { outs[outs.length - 1].role = "both"; nsCfg.groups = orderGroups(nsCfg.groups); }
     }
 
     let tierLabel = {
@@ -666,7 +697,6 @@
       const named = groupNames(key, label, tierCfg.groups);
       const nChain = named.filter(n => isOutRole(n.role)).length;
       const nIn = named.filter(n => isInRole(n.role)).length;
-      const nInOnly = named.filter(n => n.role === "inbound").length;
       const inOwnSubnet = nIn >= 2;       // then every inbound-only group has a /24 of its own
       /* per-subnet address law (see IP Plan): statics .4–.99 (96 max),
          VIP .100 (+ ladder .101+ for proxy groups in the base subnet),
@@ -679,11 +709,11 @@
       tierCfg.groups.forEach((cfg, gi) => {
         const vmss = cfg.kind === "vmss";
         const ha = vmss || cfg.count >= 2;
-        const { group, display, role, chainIdx, inIdx, inOnlyIdx } = named[gi];
+        const { group, display, role, chainIdx, inIdx, inOnlyRank } = named[gi];
         const inOnly = role === "inbound";
         const inMember = isInRole(role);
         /* an inbound-only group's own subnet, numbered along the inbound path (Internet side first) */
-        const q = inOnly && inOwnSubnet ? nInOnly - inOnlyIdx + 1 : 0;
+        const q = inOnly && inOwnSubnet ? inOnlyRank : 0;
 
         /* subnet assignment: hop 1, proxy groups and a lone inbound group → base internal
            subnet; hop i ≥ 2 → Subnet-*-Internal-i; inbound-only group of a longer path →
@@ -769,14 +799,14 @@
       });
       const chainedG = groups.filter(g => g.chainIdx !== null);
       if (!chainedG.length && groups.length) {
-        err(`${label} tier has no chained group`,
-          `None of the ${groups.length} groups is in the chain; at least one must be, to receive routed traffic (0.0.0.0/0 / east-west). Inbound and proxy groups are reached directly, never through a route table.`);
+        err(`${label} tier has no ${internetTier ? "outbound hop" : "group in the chain"}`,
+          `None of the ${groups.length} groups is ${internetTier ? "on the outbound path" : "in the chain"}; at least one must be, because workload route tables send ${internetTier ? "Internet-bound" : "east-west"} traffic to hop 1. Inbound and proxy groups are never the target of a workload route.`);
       }
       const g0 = chainedG[0] || groups.find(g => g.hop.ip) || groups[0];
 
       /* ── the inbound path: Internet → public load balancer → inbound hop 1 → … → workload.
-         It is a chain of its own. A group may serve both directions, and then the two paths
-         cross it in opposite order. Each hop source-NATs to the NIC it forwards from, so the
+         It is a chain of its own, with its own order. A group may serve both directions and
+         stand anywhere on each path. Each hop source-NATs to the NIC it forwards from, so the
          reply retraces the same hops; each hop's subnet route table passes workload-bound
          traffic to the next hop, and the last hop delivers over the peering.              */
       const inPath = internetTier ? groups.filter(g => g.inMember).sort((a, b) => a.inIdx - b.inIdx) : [];
@@ -789,7 +819,7 @@
             `In the single tier only the last hop has a NIC in ${FW_EXT}, and every earlier hop's route table already steers workload-bound traffic along the inspection chain. Give both directions to the last hop, or use an inbound-only group.`);
         } else if (next && (g.chainIdx === 1 || key === "fw")) {
           err(`${label} tier: ${g.display} cannot pass inbound traffic on`,
-            `${g.display} delivers ${key === "fw" ? "inspected traffic" : "outbound replies"} straight to the workloads, so its subnet cannot also carry a route that hands workload-bound traffic to ${next.display}. Move ${next.display} below ${g.display} in the list, or make ${g.display} outbound only.`);
+            `${g.display} delivers ${key === "fw" ? "inspected traffic" : "outbound replies"} straight to the workloads, so its subnet cannot also carry a route that hands workload-bound traffic to ${next.display}. Make ${g.display} the last inbound hop, or take it off the inbound path.`);
         }
       });
       let inboundPlan = null;
@@ -808,7 +838,7 @@
           `Path: Internet → ${plbName} (public IP, one rule per published port) → ${names.join(" → ")} → workload. ${first.display} applies DNAT, and every hop source-NATs to the NIC it forwards from, so the reply retraces the same hops and instances. ` +
           (names.length > 1 ? "Each hop's own subnet route table hands workload-bound traffic to the next hop; the last one delivers over the peering. " : "") +
           (!shared.length ? "No inbound hop is part of the outbound chain, so inbound load never competes with outbound or east-west traffic. "
-            : `${shared.join(", ")} ${shared.length === 1 ? "serves" : "serve"} both directions${chainedG.length > 1 || names.length > 1 ? ": the outbound chain and the inbound path cross " + (shared.length === 1 ? "it" : "them") + " in opposite order" : ", the load-balancer sandwich"}. `) +
+            : `${shared.join(", ")} ${shared.length === 1 ? "serves" : "serve"} both directions${chainedG.length > 1 || names.length > 1 ? ": on the outbound chain and on the inbound path, each in its own order" : ", the load-balancer sandwich"}. `) +
           "HTTP(S) applications are published through an Application Gateway (WAF) in an Online spoke; keep this path for what must terminate on the NVAs, or put the web application firewall first in it (Section 5).",
           "security");
         if (names.length > 3) {
@@ -2158,5 +2188,5 @@
     return plan;
   }
 
-  return { buildPlan: buildPlanChecked, defaultState, groupNames };
+  return { buildPlan: buildPlanChecked, defaultState, groupNames, orderGroups };
 }));

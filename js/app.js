@@ -295,6 +295,9 @@
       if (outs.length && !fwLast) outs[outs.length - 1].role = "both";
     }
     delete s.nsInbound;
+    // each path has its own order: groups are kept in display order, inbound positions numbered
+    s.ns.groups = E.orderGroups(s.ns.groups);
+    s.ew.groups = E.orderGroups(s.ew.groups);
     s.nvaMgmtSplit = !!s.nvaMgmtSplit;
     // ... and no naming field: it keeps the descriptive names it was deployed with
     st.azure.naming = st.azure.naming === "caf" ? "caf" : "legacy";
@@ -631,6 +634,39 @@
   }
 
   /* ── ordered NVA group rows per tier (chained by sort order) ── */
+  /* which paths a group is on */
+  const onOut = (g) => ["chain", "both"].includes(groupRole(g));
+  const onIn = (g) => ["inbound", "both"].includes(groupRole(g));
+  /* put a group at a position on each path of its tier (1-based; 0 = not on that path).
+     The other groups keep their order; E.orderGroups then renumbers and sorts for display. */
+  function setGroupPaths(tier, g, out, inn) {
+    const outs = tier.groups.filter(x => onOut(x) && x !== g);
+    const ins = tier.groups.filter(x => onIn(x) && x !== g).sort((a, b) => (a.inPos || 0) - (b.inPos || 0));
+    if (out > 0) outs.splice(Math.min(out - 1, outs.length), 0, g);
+    if (inn > 0) ins.splice(Math.min(inn - 1, ins.length), 0, g);
+    g.role = out > 0 ? (inn > 0 ? "both" : "chain") : (inn > 0 ? "inbound" : "proxy");
+    g.standalone = out === 0;
+    ins.forEach((x, i) => { x.inPos = i + 1; });
+    if (inn === 0) delete g.inPos;
+    tier.groups = E.orderGroups([...outs, ...tier.groups.filter(x => !outs.includes(x))]);
+  }
+  const tierNames = (k) => {
+    const single = state.security.arch === "single";
+    return E.groupNames(k === "ns" && single ? "fw" : k, k === "ew" ? "East-West" : single ? "Inspection" : "North-South", state.security[k].groups);
+  };
+  /* the two paths written out, in the order traffic crosses them */
+  function renderTierPaths(k) {
+    const el = $(`#${k}-paths`);
+    if (!el) return;
+    const named = tierNames(k);
+    const seq = (f) => named.filter(n => n[f] !== null).sort((a, b) => a[f] - b[f]).map(n => esc(n.display));
+    const outs = seq("chainIdx"), ins = k === "ns" ? seq("inIdx") : [];
+    const single = state.security.arch === "single";
+    if (k === "ew") { el.innerHTML = outs.length > 1 ? `<b>Chain</b> spokes, on-premises → ${outs.join(" → ")} → destination` : ""; return; }
+    el.innerHTML = `<b>${single ? "Chain" : "Out"}</b> workloads → ${outs.join(" → ") || "no hop"} → ${single ? "Internet, spokes" : "Internet"}<br>` +
+      `<b>In</b> ${ins.length ? `Internet → ${ins.join(" → ")} → workloads` : "not through these NVAs"}`;
+  }
+
   function renderTierGroups(k) {
     const wrap = $(`#${k}-groups`);
     if (!wrap) return;
@@ -641,11 +677,12 @@
     const single = state.security.arch === "single";
     wrap.dataset.arch = state.security.arch;
     const internet = k === "ns";                       // the tier that faces the Internet
-    const named = E.groupNames(internet && single ? "fw" : k, k === "ew" ? "East-West" : single ? "Inspection" : "North-South", tier.groups);
-    const outWord = single ? "Inspection" : "Outbound";
-    const roles = internet
-      ? [["both", `${outWord} + inbound`], ["chain", `${outWord} only`], ["inbound", "Inbound only"], ["proxy", "Explicit proxy"]]
-      : [["chain", "In the chain"], ["proxy", "Outside the chain"]];
+    tier.groups = E.orderGroups(tier.groups);          // display order: outbound hops, inbound-only groups, proxies
+    const named = tierNames(k);
+    renderTierPaths(k);
+    const nOut = tier.groups.filter(onOut).length, nIn = tier.groups.filter(onIn).length;
+    const opts = (n, cur) => `<option value="0"${cur ? "" : " selected"}>–</option>` +
+      Array.from({ length: n }, (_, i) => `<option value="${i + 1}"${cur === i + 1 ? " selected" : ""}>${i + 1}</option>`).join("");
     tier.groups.forEach((g, gi) => {
       const row = document.createElement("div");
       row.className = "group-row";
@@ -656,7 +693,7 @@
       const pillTxt = n.role === "proxy" ? (internet ? "proxy" : "direct")
         : [n.chainIdx ? `hop ${n.chainIdx}` : "", n.inIdx ? `in ${n.inIdx}` : ""].filter(Boolean).join(" · ");
       const pillCls = n.role === "proxy" || n.role === "inbound" ? "info" : n.chainIdx === 1 ? "ok" : "neutral";
-      /* a short label beside the direction, the full explanation as its tooltip */
+      /* a short label beside the positions, the full explanation as its tooltip */
       const outSide = n.chainIdx === null ? ["", ""]
         : n.nChain === 1 ? ["route tables point here", "Route tables send traffic to this group (VIP .100 of the tier's internal subnet)."]
         : n.chainIdx === 1 ? [internet && !single ? "workload side" : "first hop", "First hop: route tables send traffic here (VIP .100 of the tier's internal subnet)."]
@@ -667,8 +704,10 @@
         : n.inIdx === n.nIn ? ["delivers inbound", "Last inbound hop: receives from the hop before it and delivers to the workload."]
         : ["passes inbound on", "Receives inbound from the hop before it and hands it to the next inbound hop."];
       const [side, sideTip] = n.role === "proxy"
-        ? ["clients address it directly", "Outside the chain: no route points here. Clients address it themselves, for example an explicit proxy."]
+        ? ["clients address it directly", "On neither path: no route points here. Clients address it themselves, for example an explicit proxy."]
         : [[outSide[0], inSide[0]].filter(Boolean).join(" · "), [outSide[1], inSide[1]].filter(Boolean).join(" ")];
+      const outPos = n.chainIdx || 0, inPos = n.inIdx || 0;
+      const outLabel = internet ? (single ? "Chain" : "Out") : "Hop";
       row.innerHTML =
         `<div class="tier-head">
            <span class="pill ${pillCls} adv" title="${esc(sideTip)}">${pillTxt}</span>
@@ -677,11 +716,10 @@
              <label class="seg-opt"><input type="radio" name="${kindName}" value="vm"${g.kind !== "vmss" ? " checked" : ""}><span>VMs</span></label>
              <label class="seg-opt"><input type="radio" name="${kindName}" value="vmss"${g.kind === "vmss" ? " checked" : ""}><span>VMSS</span></label>
            </div>
-           <button class="btn icon-btn g-up adv" type="button" aria-label="Move group ${gi + 1} up"${gi === 0 ? " disabled" : ""}>↑</button>
-           <button class="btn icon-btn g-down adv" type="button" aria-label="Move group ${gi + 1} down"${gi === tier.groups.length - 1 ? " disabled" : ""}>↓</button>
          </div>
          <div class="tier-head adv">
-           <select class="g-role" aria-label="Group ${gi + 1} direction" title="${esc(sideTip)}">${roles.map(([v, t]) => `<option value="${v}"${n.role === v ? " selected" : ""}>${t}</option>`).join("")}</select>
+           <label class="pos-field" title="${internet ? "Position on the outbound path, counted from the workloads. – takes the group off it." : "Position in the chain. – takes the group out of it."}"><span>${outLabel}</span><select class="g-out" aria-label="Group ${gi + 1}, position on the ${internet ? "outbound path" : "chain"}">${opts(nOut + (outPos ? 0 : 1), outPos)}</select></label>
+           ${internet ? `<label class="pos-field" title="Position on the inbound path, counted from the Internet. – takes the group off it."><span>In</span><select class="g-in" aria-label="Group ${gi + 1}, position on the inbound path">${opts(nIn + (inPos ? 0 : 1), inPos)}</select></label>` : ""}
            <span class="hint g-side" title="${esc(sideTip)}">${esc(side)}</span>
          </div>
          <div class="tier-controls">` +
@@ -696,8 +734,10 @@
              `</div>`) +
         `<button class="btn danger-ghost g-del adv" type="button" aria-label="Remove group ${gi + 1}"${tier.groups.length === 1 ? " disabled" : ""}>✕</button>
          </div>`;
-      row.querySelector(".g-name").addEventListener("input", (e) => { g.name = e.target.value; recompute(false); });
-      row.querySelector(".g-role").addEventListener("change", (e) => { g.role = e.target.value; g.standalone = g.role === "inbound" || g.role === "proxy"; renderTierGroups(k); recompute(); });
+      row.querySelector(".g-name").addEventListener("input", (e) => { g.name = e.target.value; renderTierPaths(k); recompute(false); });
+      row.querySelector(".g-out").addEventListener("change", (e) => { setGroupPaths(tier, g, +e.target.value, inPos); renderTierGroups(k); recompute(); });
+      const gin = row.querySelector(".g-in");
+      if (gin) gin.addEventListener("change", (e) => { setGroupPaths(tier, g, outPos, +e.target.value); renderTierGroups(k); recompute(); });
       row.querySelectorAll(`input[name="${kindName}"]`).forEach(r =>
         r.addEventListener("change", () => { g.kind = r.value; renderTierGroups(k); recompute(); }));
       const sel = row.querySelector(".g-count");
@@ -707,10 +747,8 @@
       const mn = row.querySelector(".g-min"), mx = row.querySelector(".g-max");
       if (mn) mn.addEventListener("input", () => { g.min = clampInt(mn.value, 1, 50, 2); recompute(); });
       if (mx) mx.addEventListener("input", () => { g.max = clampInt(mx.value, 1, 50, 4); recompute(); });
-      row.querySelector(".g-up").addEventListener("click", () => { const a = tier.groups; [a[gi - 1], a[gi]] = [a[gi], a[gi - 1]]; renderTierGroups(k); recompute(); });
-      row.querySelector(".g-down").addEventListener("click", () => { const a = tier.groups; [a[gi + 1], a[gi]] = [a[gi], a[gi + 1]]; renderTierGroups(k); recompute(); });
       row.querySelector(".g-del").addEventListener("click", () => {
-        withUndo(`Removed NVA group ${g.name || gi + 1}`, () => { tier.groups.splice(gi, 1); renderTierGroups(k); recompute(); });
+        withUndo(`Removed NVA group ${g.name || gi + 1}`, () => { tier.groups.splice(tier.groups.indexOf(g), 1); renderTierGroups(k); recompute(); });
       });
       wrap.appendChild(row);
     });
@@ -1670,6 +1708,7 @@
       const b = $(`#${k}-add-group`);
       if (b) b.addEventListener("click", () => {
         state.security[k].groups.push({ kind: "vm", count: 2, min: 2, max: 4, name: "", names: [] });
+        state.security[k].groups = E.orderGroups(state.security[k].groups);      // a new group is the next hop of the chain
         renderTierGroups(k);
         recompute();
       });
