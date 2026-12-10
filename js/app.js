@@ -1026,10 +1026,10 @@
             : `${g.count}× ${g.ha ? `active-active ${behind}` : g.plbName ? `single instance ${behind}` : "single instance · next hop = NIC IP"}`;
           rows2 += `<tr class="row-section"><td colspan="5">${esc(g.display)}, ${esc(t.label)} tier · ${pos}${head}</td></tr>`;
           if (g.vmss) {
-            rows2 += `<tr><td class="mono">${esc(g.vmssName)}</td><td class="mono">${g.extSubnet ? `dynamic <span class="muted">${g.extSubnet}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">dynamic <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">dynamic${t.mgmtSubnet ? ` <span class="muted">${t.mgmtSubnet}</span>` : ""}</td><td class="mono">${g.hop.ip ? `${g.hop.ip} <span class="muted">via VMSS profile</span>` : "-"}</td></tr>`;
+            rows2 += `<tr><td class="mono">${esc(g.vmssName)}</td><td class="mono">${g.extSubnet ? `dynamic <span class="muted">${g.extSubnet}${g.extIdle ? " · idle" : ""}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">dynamic <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">dynamic${t.mgmtSubnet ? ` <span class="muted">${t.mgmtSubnet}</span>` : ""}</td><td class="mono">${g.hop.ip ? `${g.hop.ip} <span class="muted">via VMSS profile</span>` : "-"}</td></tr>`;
           } else {
             rows2 += g.instances.map(x =>
-              `<tr><td class="mono">${esc(x.name)}</td><td class="mono">${x.ext ? `${x.ext} <span class="muted">${g.extSubnet || t.extSubnet}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">${x.int} <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">${x.mgmt ? `${x.mgmt} <span class="muted">${t.mgmtSubnet || ""}</span>` : "-"}</td><td class="mono">${x.loopbacks.join(", ") || "-"}</td></tr>`).join("");
+              `<tr><td class="mono">${esc(x.name)}</td><td class="mono">${x.ext ? `${x.ext} <span class="muted">${g.extSubnet || t.extSubnet}${g.extIdle ? " · idle" : ""}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">${x.int} <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">${x.mgmt ? `${x.mgmt} <span class="muted">${t.mgmtSubnet || ""}</span>` : "-"}</td><td class="mono">${x.loopbacks.join(", ") || "-"}</td></tr>`).join("");
           }
         });
       });
@@ -1207,7 +1207,7 @@
       label: fitPx(label, chipW - 28, CH_LABEL),
       subs: [].concat(sub || []).filter(Boolean).flatMap(wrapSub),
       cls: cls || "",
-      tip: [label].concat(sub || []).filter(Boolean).join(", "),
+      tip: [label].concat(sub || []).filter(Boolean).join(", ") + (opts && opts.note ? ". " + opts.note : ""),
       gw: !!(opts && opts.gw),
       egress: !!(opts && opts.egress),
       egName: (opts && opts.egName) || "",
@@ -1221,7 +1221,8 @@
     }
     const subOf = (k) => hubSubs.find(x => x.key === k);
     /* the subnets an NVA group's NICs live in: internal, and external or forward when it has one */
-    const groupNets = (g) => `int ${g.intSubnet}` + (g.extSubnet ? ` · ${/forward/i.test(g.extName || "") ? "fwd" : "ext"} ${g.extSubnet}` : "");
+    const groupNets = (g) => `int ${g.intSubnet}` + (g.extSubnet ? ` · ${/forward/i.test(g.extName || "") ? "fwd" : "ext"} ${g.extSubnet}${g.extIdle ? " (idle)" : ""}` : "");
+    const idleNote = (g) => g && g.extIdle ? "The external NIC is idle: East-West traffic enters and leaves through the internal NIC, and no route points at the external subnet. Tick East-West NVAs single-arm to plan without it" : "";
     const fwNets = () => {
       const a = subOf("azfw"), m = state.security.azfwMgmt !== false ? subOf("azfwm") : null;
       return a ? `AzureFirewallSubnet ${a.cidr}` + (m ? ` · mgmt ${m.cidr}` : "") : "";
@@ -1252,7 +1253,7 @@
           const full = item.azfw ? "Azure Firewall" : item.g.display;      // "North-South hop 3", or the typed name
           // inbound enters at inbound hop 1, or at the firewall when it closes the chain and no NVA takes inbound
           const entry = item.azfw ? !!(isEgress && inb && inb.via === "azfw") : !!item.g.faces;
-          const opts = { egress: isEgress, egName: full, inbound: entry, inName: item.azfw ? "Azure Firewall (DNAT)" : full };
+          const opts = { egress: isEgress, egName: full, inbound: entry, inName: item.azfw ? "Azure Firewall (DNAT)" : full, note: idleNote(item.g) };
           const num = numbered ? `${si + 1}. ` : "";
           if (item.azfw) addChip(`${num}Azure Firewall${suffix}`, [`private IP ${plan.azfw.ip}`, fwNets()], cls, opts);
           else addChip(`${num}${name} (${grpTxt(item.g)})${suffix}`, [`${item.g.hop.label} ${item.g.hop.ip}`, inLine(item.g), nets(item.g)], cls, opts);
@@ -1266,7 +1267,7 @@
             if (!fwDone && fwAt < si) { hopChip(fwAt); fwDone = true; }
             hopChip(si);
           } else if (g.role === "proxy") {
-            addChip(`${g.display} (${grpTxt(g)}) · ${internet ? "explicit proxy" : "direct access"}`, [`${g.hop.label} ${g.hop.ip}`, nets(g)], cls);
+            addChip(`${g.display} (${grpTxt(g)}) · ${internet ? "explicit proxy" : "direct access"}`, [`${g.hop.label} ${g.hop.ip}`, nets(g)], cls, { note: idleNote(g) });
           } else {
             addChip(`${g.display} (${grpTxt(g)})`, [inLine(g), g.hop.ip ? `${g.hop.label} ${g.hop.ip}` : "", nets(g)], cls, { inbound: !!g.faces, inName: g.display });
           }

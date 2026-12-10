@@ -755,7 +755,10 @@
                       vip, hop, ilbName: ha && needsIlb ? ilbName : null, plbName: faces ? plbName : null,
                       vmssName: `vmss-${group}`, instances,
                       intKey: ownKey, intSubnet: own.cidr, intName: ownName,
-                      extSubnet: extSub ? extSub.cidr : null, extName: extSub ? extSubName : null });
+                      extSubnet: extSub ? extSub.cidr : null, extName: extSub ? extSubName : null,
+                      /* East-West traffic enters and leaves through the internal NIC: no route points
+                         into Subnet-EW-External, so a NIC there is idle (kept for two-arm images)  */
+                      extIdle: key === "ew" && !!extSub && !usesFwd });
         if (ha && needsIlb) ilbs.push({
           name: ilbName, vip, subnet: ownName,
           pool: vmss ? `vmss-${group} (Flex), autoscale ${cfg.min}–${cfg.max} instances, dynamic NIC IPs` : instances.map(x => x.int).join(", "),

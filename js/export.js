@@ -80,14 +80,14 @@
             g.role === "proxy" ? "outside the chain" : ""].filter(Boolean);
           const pos = posBits.length ? ` (${posBits.join(", ")})` : "";
           const intS = g.intSubnet || t.intSubnet;
-          const extS = g.extSubnet || "no external NIC";
+          const extS = g.extSubnet ? g.extSubnet + (g.extIdle ? " (idle)" : "") : "no external NIC";
           const behind = [g.ilbName ? `behind ${g.ilbName} (VIP ${g.hop.ip})` : "", g.plbName ? `behind ${g.plbName} (public)` : ""].filter(Boolean).join(" and ") || "next hop = NIC IP";
           if (g.vmss) {
             lines.push(`**${g.display}, ${t.label}${pos}**: VMSS Flex (${g.vmssName}), autoscale ${g.scale.min}–${g.scale.max} ${behind}. Instance NICs are dynamic in ${extS} / ${intS}.\n`);
           } else {
             lines.push(`**${g.display}, ${t.label}${pos}**: ${g.count}× ${g.ha ? `active-active ${behind}` : g.plbName ? `single instance behind ${g.plbName} (public)` : "single instance (next hop = NIC IP)"}\n`);
             lines.push(mdTable(["NVA", "External NIC", "Internal NIC", "Mgmt NIC", "Loopback VIP"],
-              g.instances.map(x => [x.name, x.ext ? `${x.ext} (${g.extName || extS})` : "none (single-arm)", `${x.int} (${g.intName || intS})`, x.mgmt || "-", x.loopbacks.join(", ") || "-"])));
+              g.instances.map(x => [x.name, x.ext ? `${x.ext} (${g.extName || extS}${g.extIdle ? ", idle" : ""})` : "none (single-arm)", `${x.int} (${g.intName || intS})`, x.mgmt || "-", x.loopbacks.join(", ") || "-"])));
           }
         });
       });

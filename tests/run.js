@@ -1422,6 +1422,8 @@ section("Scenario 15, the inbound path as a chain, management subnet per tier (I
   const tierOf = (p, k) => p.nva.tiers.find(t => t.key === k);
   const G = (name, role) => ({ kind: "vm", count: 2, name, role });
   const errs = (p) => p.msgs.filter(m => m.level === "err").map(m => m.title);
+  /* is the IP a next hop starts with inside this subnet? */
+  const inNetOf = (nextHop, cidr) => { const ipStr = String(nextHop || "").split(" ")[0]; if (!/^\d+\.\d+\.\d+\.\d+$/.test(ipStr)) return false; const c = C.parseCidr(cidr), a = C.parseCidr(ipStr + "/32").base; return Math.floor(a / c.size) * c.size === c.base; };
   /* effective routes of a hub subnet: the hub itself and the peered VNets are system routes */
   const hubEff = (p, rtName) => [
     ...p.hub.prefixes.map(h => ({ prefix: h, src: "SYS", via: "vnet" })),
@@ -1538,6 +1540,21 @@ section("Scenario 15, the inbound path as a chain, management subnet per tier (I
     ok(singleArch.summary.mgmtSplit === false && !singleArch.hub.subnets.some(x => x.name === "Subnet-NVA-Management-EW"), "single tier: one tier, one management subnet");
     const auto = mk(st => { st.azure.mode = "auto"; st.security.nvaMgmtSplit = true; }).p;
     ok(!auto.hasErrors && auto.hub.subnets.some(x => x.name === "Subnet-NVA-Management-EW" && !x.reserved), "auto mode packs the second management subnet");
+  }
+
+  /* ── an East-West external NIC is idle, and says so ── */
+  {
+    const { p, s } = mk(st => { st.security.ew = { groups: [G("", "chain"), G("", "chain"), G("px", "proxy")] }; st.security.ns = { groups: [G("", "both"), G("", "chain")] }; });
+    const ew = tierOf(p, "ew"), ns = tierOf(p, "ns");
+    ok(ew.groups.map(g => g.extIdle).join() === "false,true,true" && ew.groups[0].extName === "Subnet-EW-Forward" && ew.groups[1].extName === "Subnet-EW-External",
+       "East-West: hop 1's forward NIC works, every NIC in Subnet-EW-External is idle", ew.groups.map(g => g.extName + ":" + g.extIdle).join());
+    ok(!p.routeTables.some(rt => rt.routes.some(r => inNetOf(r.nextHop, p.hub.subnets.find(x => x.name === "Subnet-EW-External").cidr))),
+       "which is true to the plan: no route points into Subnet-EW-External");
+    ok(ns.groups.every(g => g.extIdle === false), "North-South: an external NIC exists only where it is used, never idle");
+    ok(tierOf(mk().p, "ew").groups[0].extIdle === true && tierOf(mk(st => { st.security.ewSingleArm = true; }).p, "ew").groups[0].extIdle === false,
+       "default East-West group: idle external NIC; single-arm: no external NIC to mark");
+    ok(/\(Subnet-EW-External, idle\)/.test(X.buildMarkdown(p, s, "2026-12-10")) && !/Subnet-EW-Forward, idle|Subnet-NS-External, idle/.test(X.buildMarkdown(p, s, "2026-12-10")),
+       "markdown report marks the idle NICs and only those");
   }
 }
 
