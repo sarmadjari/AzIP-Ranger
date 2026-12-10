@@ -31,6 +31,7 @@
       ["Azure supernet", state.azure.cidr],
       ["Region (naming)", s.region],
       ["Layout mode", s.mode === "reference" ? `v${V.ipPlan} reference (/13 regional template)` : "Auto right-size"],
+      ["Hub layout", s.layout === "minimal" ? "Connectivity-only hub, identity and shared services in platform VNets (IP Plan 6.0)" : "Identity and shared services inside the hub (IP Plan 5.x layout)"],
       ["Architecture", s.arch],
       ["Hybrid connectivity", s.hybrid],
       ["On-prem prefixes", plan.onprem.map(o => `${o.name}: ${o.cidr}`).join("; ") || "-"],
@@ -43,6 +44,10 @@
     }
     lines.push(`## 3. Master IP Allocation\n`);
     lines.push(mdTable(["Block", "CIDR", "Addresses", "Note"], plan.masterRows.map(r => [r.name.replace(/&nbsp;/g, " "), r.cidr, fmt(r.addresses), r.note])));
+    if (plan.landingZones) {
+      lines.push(`### VNets by landing zone\n`);
+      lines.push(mdTable(["Landing zone", "Part (CAF)", "VNet", "Address space", "Notes"], plan.landingZones.map(r => [r.zone, r.area, r.vnet, r.cidr, r.note])));
+    }
     lines.push(`## 4. Hub VNet, \`${plan.hub.name}\`\n`);
     lines.push(`Address prefixes: ${plan.hub.prefixes.map(p => `\`${p}\``).join(" + ")}\n`);
     lines.push(mdTable(["Subnet", "CIDR", "Usable", "Purpose", "Route Table", "NSG", "Status"],
@@ -71,6 +76,12 @@
       });
     }
     if (plan.azfw) lines.push(`**Azure Firewall**: role: ${plan.azfw.role}, private IP ${plan.azfw.ip}.\n`);
+    (plan.platformVnets || []).forEach(v => {
+      lines.push(`### ${v.label} VNet, \`${v.name}\` (\`${v.cidr}\`)\n`);
+      lines.push(`Platform VNet of the ${v.subscription} subscription, peered to the hub only (never to spokes). Route table \`${v.rtName}\`.\n`);
+      lines.push(mdTable(["Subnet", "CIDR", "Usable", "Purpose", "Route Table", "NSG", "Status"],
+        v.subnets.map(x => [x.name, x.cidr, x.reserved ? "-" : fmt(x.usable), x.purpose, x.rt, x.nsg, x.reserved ? "Reserved" : "Active"])));
+    });
     lines.push(`## 5. Spoke VNets\n`);
     plan.pools.filter(p => p.allocs.length).forEach(p => {
       lines.push(`### ${p.name} pool, \`${p.cidr}\` (${Math.round(p.used / p.size * 100)}% used)\n`);
@@ -130,6 +141,7 @@
 
   function csvVnets(plan) {
     const rows = [[plan.hub.name, "Hub", "platform", plan.hub.prefixes.join(" + "), plan.summary.region, "", ""]];
+    (plan.platformVnets || []).forEach(v => rows.push([v.name, "Platform", v.label, v.cidr, plan.summary.region, "", ""]));
     plan.pools.forEach(p => p.allocs.forEach(a => rows.push([a.name, "Spoke", a.env, a.cidr, plan.summary.region, a.locked ? "yes" : "no", a.type === "online" ? "Online" : "Corp"])));
     if (plan.sandbox) plan.sandbox.vnets.forEach(v => rows.push([v.name, "Sandbox (isolated)", v.env, v.cidr, plan.summary.region, "no", "Sandbox"]));
     return toCsv(["VNet", "Role", "Environment", "AddressSpace", "Region", "Locked", "Archetype"], rows);
@@ -137,6 +149,10 @@
   function csvSubnets(plan) {
     const rows = [];
     plan.hub.subnets.forEach(x => rows.push(["Hub", plan.hub.name, x.section, x.name, x.cidr, x.reserved ? "" : C.usable(x.prefix), x.purpose, x.rt, x.nsg, x.delegation || "", x.reserved ? "Reserved" : "Active"]));
+    (plan.platformVnets || []).forEach(v => {
+      rows.push(["Platform", v.name, v.label, "(VNet)", v.cidr, "", v.label + " platform VNet", v.rtName, "", "", "Active"]);
+      v.subnets.forEach(x => rows.push(["Platform", v.name, v.label, x.name, x.cidr, x.reserved ? "" : C.usable(x.prefix), x.purpose, x.rt, x.nsg, "", x.reserved ? "Reserved" : "Active"]));
+    });
     plan.pools.forEach(p => p.allocs.forEach(a => {
       rows.push(["Spoke", a.name, a.env, "(VNet)", a.cidr, "", a.size + " spoke VNet", a.rtName, "", "", "Active"]);
       (plan.templates[a.template] || []).forEach(t => {

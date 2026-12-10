@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#0a0a0a">
 <title>AzIP-Ranger · Azure Landing Zone Network Designer</title>
 <link rel="icon" href="data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'&gt;&lt;rect width='100' height='100' rx='20' fill='%230078d4'/&gt;&lt;circle cx='50' cy='32' r='12' fill='white'/&gt;&lt;circle cx='26' cy='70' r='10' fill='white' opacity='.85'/&gt;&lt;circle cx='74' cy='70' r='10' fill='white' opacity='.85'/&gt;&lt;path d='M50 44v10M50 54L26 60M50 54l24 6' stroke='white' stroke-width='4' fill='none'/&gt;&lt;/svg&gt;">
-<link rel="stylesheet" href="css/styles.css?v=2.12.0">
+<link rel="stylesheet" href="css/styles.css?v=3.0.0">
 </head>
 <body>
 <a class="skip-link" href="#results">Skip to results</a>
@@ -209,17 +209,30 @@
         </section>
 
         <section class="card" id="card-services">
-          <header class="card-head"><h3>Hub services</h3></header>
+          <header class="card-head"><h3>Platform services</h3></header>
+          <div class="card-body">
+            <div class="field">
+              <span class="label" id="hub-layout-label">Identity and management services live in</span>
+              <div class="seg" role="radiogroup" aria-labelledby="hub-layout-label">
+                <label class="seg-opt"><input type="radio" name="hub-layout" value="minimal" checked><span>Their own VNets</span></label>
+                <label class="seg-opt"><input type="radio" name="hub-layout" value="classic"><span>The hub (5.x)</span></label>
+              </div>
+              <p class="hint" id="hub-layout-hint"></p>
+            </div>
+          </div>
           <div class="card-body two-col">
+            <p class="svc-grp" data-grp="Hub VNet · connectivity|Hub VNet · Connectivity subscription">Hub VNet</p>
             <label class="check"><input type="checkbox" id="svc-bastion" checked><span>Azure Bastion <small>/26</small></span></label>
             <label class="check"><input type="checkbox" id="svc-dns" checked><span>DNS Private Resolver <small>2 × /28</small></span></label>
-            <label class="check"><input type="checkbox" id="svc-dc" checked><span>Domain Controllers <small>/24</small></span></label>
-            <label class="check"><input type="checkbox" id="svc-mon" checked><span>Monitoring <small>/24</small></span></label>
-            <label class="check"><input type="checkbox" id="svc-kv" checked><span>Key Vault PEs <small>/24</small></span></label>
-            <label class="check"><input type="checkbox" id="svc-jump" checked><span>Jump Servers <small>/24</small></span></label>
-            <label class="check"><input type="checkbox" id="svc-pe" checked><span>Hub Private Endpoints <small>/24</small></span></label>
-            <label class="check"><input type="checkbox" id="svc-mgmt" checked><span>Management section <small>3 × /24</small></span></label>
             <label class="check"><input type="checkbox" id="svc-ddos" checked><span>DDoS Network Protection <small>plan</small></span></label>
+            <p class="svc-grp" data-grp="Hub VNet · identity|Identity VNet · Identity subscription">Identity</p>
+            <label class="check"><input type="checkbox" id="svc-dc" checked><span>Domain Controllers <small data-sz="/24|/26">/24</small></span></label>
+            <p class="svc-grp" data-grp="Hub VNet · shared services and management|Management VNet · Management subscription">Management</p>
+            <label class="check"><input type="checkbox" id="svc-mon" checked><span>Monitoring <small data-sz="/24|/26">/24</small></span></label>
+            <label class="check"><input type="checkbox" id="svc-kv" checked><span>Key Vault PEs <small data-sz="/24|/26">/24</small></span></label>
+            <label class="check"><input type="checkbox" id="svc-jump" checked><span>Jump Servers <small data-sz="/24|/26">/24</small></span></label>
+            <label class="check"><input type="checkbox" id="svc-pe" checked><span><span data-lbl="Hub Private Endpoints|Platform Private Endpoints">Hub Private Endpoints</span> <small data-sz="/24|/25">/24</small></span></label>
+            <label class="check"><input type="checkbox" id="svc-mgmt" checked><span><span data-lbl="Management section|Automation, Backup, Update">Management section</span> <small data-sz="3 × /24|3 × /27">3 × /24</small></span></label>
           </div>
         </section>
       </div>
@@ -309,8 +322,10 @@
       </section>
 
       <section id="tab-plan" role="tabpanel" aria-labelledby="tabbtn-plan" hidden>
+        <div class="panel"><h3>Landing zone VNets</h3><div id="lz-plan"></div></div>
         <div class="panel"><h3>Master Allocation</h3><div id="master-plan"></div></div>
         <div class="panel"><h3>Hub VNet</h3><div id="hub-plan"></div></div>
+        <div class="panel" id="panel-platform" hidden><h3>Platform VNets</h3><div id="platform-plan"></div></div>
         <div class="panel"><h3>Spoke VNets</h3><div id="spoke-plan"></div></div>
       </section>
 
@@ -373,11 +388,11 @@
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <!-- bump ?v= on every release so browsers never serve a stale build -->
-<script src="js/version.js?v=2.12.0"></script>
-<script src="js/config.js?v=2.12.0"></script>
-<script src="js/cidr.js?v=2.12.0"></script>
-<script src="js/engine.js?v=2.12.0"></script>
-<script src="js/export.js?v=2.12.0"></script>
-<script src="js/app.js?v=2.12.0"></script>
+<script src="js/version.js?v=3.0.0"></script>
+<script src="js/config.js?v=3.0.0"></script>
+<script src="js/cidr.js?v=3.0.0"></script>
+<script src="js/engine.js?v=3.0.0"></script>
+<script src="js/export.js?v=3.0.0"></script>
+<script src="js/app.js?v=3.0.0"></script>
 </body>
 </html>

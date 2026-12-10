@@ -131,7 +131,7 @@
 
   function defaultState() {
     return {
-      azure: { cidr: "10.0.0.0/12", region: "westeurope", mode: "reference", reserveRegion2: true, headroom: true },
+      azure: { cidr: "10.0.0.0/12", region: "westeurope", mode: "reference", layout: "minimal", reserveRegion2: true, headroom: true },
       onprem: [
         { id: 1, name: "HQ / Datacenter", cidr: "192.168.0.0/16" },
       ],
@@ -256,6 +256,19 @@
     }
     plan.mode = mode;
 
+    /* hub layout. "minimal" (IP Plan 6.0): the hub VNet holds connectivity only, and
+       identity and shared services live in their own platform VNets peered to it.
+       "classic" (IP Plan 5.x): they are subnets of the hub. A design saved before
+       6.0 carries no layout field and stays classic, so its addresses never move.  */
+    const layout = state.azure.layout === "minimal" ? "minimal" : "classic";
+    const minimal = layout === "minimal";
+    plan.layout = layout;
+    if (!minimal) {
+      info("Hub layout 5.x: shared services live in the hub",
+        "Domain controllers, monitoring, Key Vault endpoints, jump servers and the management subnets are planned inside the hub VNet, as in IP Plan 5.x. CAF keeps the hub for connectivity and gives identity and management their own VNets, one per platform subscription. A deployed hub can stay as it is; choose the connectivity-only hub for new designs (Section 3.4).",
+        "services");
+    }
+
     /* legacy "mixed" (NVA on one tier, Azure Firewall on the other) was
        retired from the UI. Map it to the nearest current shape, dual-tier
        NVA with the firewall chained into the tier it used to own, so old
@@ -335,19 +348,36 @@
     const cat = [];
     const add = (key, section, name, prefix, purpose, rt, nsg, opts) =>
       cat.push(Object.assign({ key, section, name, prefix, purpose, rt: rt || "-", nsg: nsg || "-" }, opts));
+    /* DNS resolver endpoints. Classic: Shared Services section, routed like a platform
+       workload. Minimal: connectivity, anchored in the gap after Bastion so the address
+       never depends on chain subnets, and without a route table: every client reaches
+       them over system routes and the replies come straight back.                    */
+    const dnsRows = () => {
+      const sec = minimal ? "conn" : "shared";
+      const dnsRt = minimal ? "None (system routes)" : "RT-Platform-Workloads";
+      add("dnsin",  sec, "Subnet-DNS-Inbound",  28, "DNS Resolver inbound endpoint",  dnsRt, "None (delegated)", { active: svc.dns, delegation: "Microsoft.Network/dnsResolvers" });
+      add("dnsout", sec, "Subnet-DNS-Outbound", 28, "DNS Resolver outbound endpoint", dnsRt, "None (delegated)", { active: svc.dns, delegation: "Microsoft.Network/dnsResolvers" });
+    };
+    /* identity and shared services: hub subnets (/24 each) in the classic layout,
+       right-sized subnets of their own platform VNet in the minimal one          */
+    const addP = (key, classicSection, vnetKey, name, classicPrefix, minimalPrefix, purpose, classicRt, nsg, active) =>
+      add(key, minimal ? vnetKey : classicSection, name, minimal ? minimalPrefix : classicPrefix, purpose,
+        minimal ? (vnetKey === "identity" ? "RT-Platform-Identity" : "RT-Platform-Management") : classicRt, nsg,
+        { active, vnet: minimal ? vnetKey : "hub" });
 
     add("gw",      "conn", "GatewaySubnet",                  26, "VPN / ExpressRoute gateways", "RT-GatewaySubnet", "None (not supported)", { active: wantGw });
     add("rs",      "conn", "RouteServerSubnet",              26, "Azure Route Server",          "None (not supported)", "None (not supported)", { active: wantRS });
     add("azfw",    "conn", "AzureFirewallSubnet",            26, azfwPurpose, chain && chainPos < chainLast ? "RT-AzureFirewallSubnet" : "None", "None (not supported)", { active: azfwSubnetActive, deployed: azfwDeployed });
     add("azfwm",   "conn", "AzureFirewallManagementSubnet",  26, "Azure Firewall mgmt (forced tunneling)", "None (Azure-managed)", "None (not supported)", { active: azfwMgmtActive, deployed: azfwDeployed && sec.azfwMgmt });
     add("bastion", "conn", "AzureBastionSubnet",             26, "Azure Bastion",               "None (not supported)", "NSG-Bastion (required)", { active: svc.bastion });
+    if (minimal) dnsRows();
     add("nsext",   "conn", FW_EXT,                           24, arch === "single" ? "NVA external NICs (Internet)" : "North-South NVA external NICs", arch === "single" ? "RT-FW-External" : "RT-NS-External", arch === "single" ? "NSG-FW-External" : "NSG-NS-External", { active: wantNSNVA });
     add("nsint",   "conn", FW_INT,                           24, arch === "single" ? "NVA internal NICs (+ ILB VIP)" : "North-South NVA internal NICs", arch === "single" ? "RT-FW-Internal" : "RT-NS-Internal", arch === "single" ? "NSG-FW-Internal" : "NSG-NS-Internal", { active: wantNSNVA });
     add("ewext",   "conn", "Subnet-EW-External",             24, "East-West NVA external NICs", "RT-EW-External", "NSG-EW-External", { active: wantEWNVA });
     add("ewint",   "conn", "Subnet-EW-Internal",             24, "East-West NVA internal NICs (+ ILB VIP)", "RT-EW-Internal", "NSG-EW-Internal", { active: wantEWNVA });
     add("rsv",     "conn", "Subnet-Reserved-Hub",            24, "Reserved (future use)",       "-", "-", { active: false, refOnly: true });
     add("nvam",    "conn", "Subnet-NVA-Management",          24, "NVA management interfaces",   "RT-NVA-Mgmt", "NSG-NVA-Mgmt", { active: isNVA });
-    add("pe",      "conn", "Subnet-PrivateEndpoints-Hub",    24, "Private Endpoints (hub)",     ", (PE return traffic bypasses UDRs)", "NSG-PrivateEndpoints", { active: svc.pe });
+    if (!minimal) add("pe", "conn", "Subnet-PrivateEndpoints-Hub", 24, "Private Endpoints (hub)", ", (PE return traffic bypasses UDRs)", "NSG-PrivateEndpoints", { active: svc.pe });
 
     /* chain-segment subnets (appended AFTER the base anchors so
        every existing CIDR is preserved; they only exist when a tier
@@ -375,16 +405,16 @@
         "RT-FW-Forward", "NSG-FW-Internal", { active: wantNSNVA });
     }
 
-    add("dnsin",  "shared", "Subnet-DNS-Inbound",  28, "DNS Resolver inbound endpoint",  "RT-Platform-Workloads", "None (delegated)", { active: svc.dns, delegation: "Microsoft.Network/dnsResolvers" });
-    add("dnsout", "shared", "Subnet-DNS-Outbound", 28, "DNS Resolver outbound endpoint", "RT-Platform-Workloads", "None (delegated)", { active: svc.dns, delegation: "Microsoft.Network/dnsResolvers" });
-    add("dc",     "shared", "Subnet-DomainControllers", 24, "AD Domain Controllers",     "RT-Platform-Workloads", "NSG-SharedServices", { active: svc.dc });
-    add("mon",    "shared", "Subnet-Monitoring",        24, "Log Analytics / monitoring", "RT-Platform-Workloads", "NSG-SharedServices", { active: svc.mon });
-    add("kv",     "shared", "Subnet-KeyVault",          24, "Key Vault private endpoints", "RT-Platform-Workloads", "NSG-SharedServices", { active: svc.kv });
-    add("jump",   "shared", "Subnet-JumpServers",       24, "Jump / admin servers",        "RT-Platform-Workloads", "NSG-JumpServers", { active: svc.jump });
+    if (!minimal) dnsRows();
+    addP("dc",     "shared", "identity", "Subnet-DomainControllers", 24, 26, "AD Domain Controllers",       "RT-Platform-Workloads", "NSG-SharedServices", svc.dc);
+    addP("mon",    "shared", "management", "Subnet-Monitoring",        24, 26, "Log Analytics / monitoring",  "RT-Platform-Workloads", "NSG-SharedServices", svc.mon);
+    addP("kv",     "shared", "management", "Subnet-KeyVault",          24, 26, "Key Vault private endpoints", "RT-Platform-Workloads", "NSG-SharedServices", svc.kv);
+    addP("jump",   "shared", "management", "Subnet-JumpServers",       24, 26, "Jump / admin servers",        "RT-Platform-Workloads", "NSG-JumpServers", svc.jump);
 
-    add("auto",   "mgmt", "Subnet-AzureAutomation",  24, "Automation accounts", "RT-Management", "NSG-Management", { active: svc.mgmt });
-    add("backup", "mgmt", "Subnet-BackupVault",      24, "Recovery Services",   "RT-Management", "NSG-Management", { active: svc.mgmt });
-    add("update", "mgmt", "Subnet-UpdateManagement", 24, "Update Management",   "RT-Management", "NSG-Management", { active: svc.mgmt });
+    addP("auto",   "mgmt",   "management", "Subnet-AzureAutomation",   24, 27, "Automation accounts", "RT-Management", "NSG-Management", svc.mgmt);
+    addP("backup", "mgmt",   "management", "Subnet-BackupVault",       24, 27, "Recovery Services",   "RT-Management", "NSG-Management", svc.mgmt);
+    addP("update", "mgmt",   "management", "Subnet-UpdateManagement",  24, 27, "Update Management",   "RT-Management", "NSG-Management", svc.mgmt);
+    if (minimal) add("pe", "management", "Subnet-PrivateEndpoints-Platform", 25, "Private Endpoints (platform services)", "None (PE return traffic bypasses UDRs)", "NSG-PrivateEndpoints", { active: svc.pe, vnet: "management" });
 
     /* ════════ 5 · PLACE THE HUB ════════ */
     const regionBase = master.base;
@@ -395,12 +425,15 @@
       { key: "mgmt",   name: "Management" },
     ];
     const S = {};
+    const hubSections = minimal ? sectionDefs.slice(0, 1) : sectionDefs;   // minimal: connectivity only
+    const allSpokesCount = (state.spokes || []).filter(x => String((x && x.name) || "").trim() && String(x.type || "").toLowerCase() !== "sandbox").length;
+    const inHub = (c) => (c.vnet || "hub") === "hub";
 
     if (mode === "reference") {
-      sectionDefs.forEach((sd, i) => {
+      hubSections.forEach((sd, i) => {
         const sBase = regionBase + i * 8192;
         sd.base = sBase; sd.cidr = C.cidr(sBase, 19);
-        const items = cat.filter(c => c.section === sd.key);
+        const items = cat.filter(c => inHub(c) && c.section === sd.key);
         const res = C.allocate(sBase, items.map(c => ({ key: c.key, prefix: c.prefix })));
         res.items.forEach(p => { S[p.key] = p; });
         if (res.end > sBase + 8192) {
@@ -415,7 +448,7 @@
       /* largest block first (stable within a size): every subnet then lands
          on its own alignment boundary with zero padding in between, so the
          free space stays one contiguous tail the hub can grow into        */
-      const items = cat.filter(c => c.active).map(c => ({ key: c.key, prefix: c.prefix }))
+      const items = cat.filter(c => inHub(c) && c.active).map(c => ({ key: c.key, prefix: c.prefix }))
         .sort((a, b) => a.prefix - b.prefix);
       if (!items.length) {
         info("Empty hub", "No hub components selected, only spoke pools will be planned.");
@@ -432,7 +465,7 @@
       }
     }
 
-    cat.forEach(c => {
+    cat.filter(inHub).forEach(c => {
       const placed = S[c.key];
       if (!placed) return;
       const isActive = c.active && !c.refOnly;
@@ -450,7 +483,56 @@
     if (mode === "auto") hub.subnets.sort((a, b) => a.base - b.base);   // list in address order
     plan.hub = hub;
 
-    const hubEnd = mode === "reference" ? regionBase + 65536 : hub.autoEnd;
+    /* ── platform VNets (minimal layout): one per CAF platform subscription that needs
+       addresses. Identity (domain controllers) and Management (monitoring, automation,
+       backup, update, jump servers, platform private endpoints). A VNet cannot span
+       subscriptions, so these cannot be subnets of the Connectivity hub.
+       Each is its own VNet peered to the hub, never to spokes or to each other.
+       Reference: fixed anchors in the platform block (regionBase + /16), every
+       subnet keeps its address whether or not the service is on. Auto: packed
+       right after the hub. Subnets are placed largest first (no padding).       */
+    const platformVnets = [];
+    let platEnd = hub.autoEnd;
+    if (minimal) {
+      const defs = [
+        { key: "identity", label: "Identity", subscription: "Identity", refOff: 65536, refPrefix: 24 },
+        { key: "management", label: "Management", subscription: "Management", refOff: 65536 + 512, refPrefix: 23 },
+      ];
+      defs.forEach(d => {
+        d.items = cat.filter(c => c.vnet === d.key && (mode === "reference" || c.active)).sort((a, b) => a.prefix - b.prefix);
+        d.live = cat.some(c => c.vnet === d.key && c.active);
+        d.need = C.allocate(0, d.items.map(c => ({ key: c.key, prefix: c.prefix }))).end;
+      });
+      const order = mode === "reference" ? defs : defs.filter(d => d.live).sort((a, b) => b.need - a.need);
+      order.forEach(d => {
+        if (!d.items.length) return;
+        const prefix = mode === "reference" ? d.refPrefix : C.coveringPrefix(0, d.need).prefix;
+        const base = mode === "reference" ? regionBase + d.refOff : C.alignUp(platEnd, prefix);
+        const res = C.allocate(base, d.items.map(c => ({ key: c.key, prefix: c.prefix })));
+        res.items.forEach(p => { S[p.key] = p; });
+        if (mode !== "reference") platEnd = base + C.sizeOf(prefix);
+        if (!d.live) return;                 // reference: the block stays reserved, no VNet yet
+        const v = { key: d.key, label: d.label, subscription: d.subscription, name: `vnet-${d.key}-${region}`, nameBase: `${d.key}-${region}`, rtName: `rt-${d.key}-${region}`,
+                    cidr: C.cidr(base, prefix), base, prefix, declared: C.sizeOf(prefix), subnetted: 0, subnets: [] };
+        d.items.forEach(c => {
+          const placed = S[c.key];
+          v.subnets.push({ key: c.key, name: c.name, cidr: placed.cidr, base: placed.base, prefix: c.prefix, usable: C.usable(c.prefix),
+                           purpose: c.purpose, rt: c.rt, nsg: c.nsg, delegation: null, reserved: !c.active });
+          if (c.active) v.subnetted += C.sizeOf(c.prefix);
+        });
+        v.subnets.sort((a, b) => a.base - b.base);
+        platformVnets.push(v);
+      });
+      platformVnets.sort((a, b) => defs.findIndex(d => d.key === a.key) - defs.findIndex(d => d.key === b.key));
+    }
+    plan.platformVnets = platformVnets;
+    if (minimal && arch === "none" && platformVnets.length && allSpokesCount > 0) {
+      warn("Platform VNets need a transit hop to reach spokes",
+        `Without central inspection nothing in the hub forwards between VNets, and peering is not transitive: spokes cannot reach ${platformVnets.map(v => v.name).join(" or ")} through the hub. Peer each spoke directly with the platform VNets it uses, add a firewall or NVA tier, or keep these services in the hub with the 5.x layout (Section 3.4).`,
+        "security");
+    }
+
+    const hubEnd = mode === "reference" ? regionBase + 65536 : (minimal ? platEnd : hub.autoEnd);
     const hubRouteCidr = mode === "reference"
       ? C.cidr(regionBase, 16)
       : (hub.prefixes[0] || C.cidr(regionBase, 24));
@@ -781,7 +863,7 @@
         }
       } else if (hubEnd > regionBase && p.base < hubEnd && regionBase < p.base + p.size) {
         lockErr(s, `Locked range of ${s.vnetName} is inside the hub block`,
-          `${p.normalized} intersects ${C.intToIp(regionBase)} – ${C.intToIp(hubEnd - 1)}, the space the hub VNet occupies.`);
+          `${p.normalized} intersects ${C.intToIp(regionBase)} – ${C.intToIp(hubEnd - 1)}, the space the hub ${minimal ? "and platform VNets occupy" : "VNet occupies"}.`);
         return;
       }
       const clash = pinned.find(o => C.overlaps(o.pin.base, o.pin.prefix, p.base, p.prefix));
@@ -798,7 +880,9 @@
       const poolML = poolObj("ml", "Medium / Large", regionBase + 4 * 65536, 15, "Medium /22 bottom-up · Large /20 top-down (Section 4.1.1)");
       const poolS1 = poolObj("s1", "Small", regionBase + 6 * 65536, 16, "Small /24 sequential");
       const poolS2 = poolObj("s2", "Small (overflow)", regionBase + 7 * 65536, 16, "Used when the first Small pool fills");
-      growth = { name: "Reserved, platform growth", cidr: `${C.cidr(regionBase + 65536, 16)} + ${C.cidr(regionBase + 2 * 65536, 15)}`, size: 196608 };
+      growth = minimal
+        ? { name: "Reserved, platform growth", cidr: C.cidr(regionBase + 2 * 65536, 15), size: 131072 }
+        : { name: "Reserved, platform growth", cidr: `${C.cidr(regionBase + 65536, 16)} + ${C.cidr(regionBase + 2 * 65536, 15)}`, size: 196608 };
       spokeAreaEnd = regionBase + 8 * 65536;
 
       const custom = spokesIn.filter(s => ![20, 22, 24].includes(SIZE[s.size].prefix));
@@ -1088,11 +1172,16 @@
     if (mode === "reference") {
       masterRows.push({ name: "Region 1", cidr: C.cidr(regionBase, 13), addresses: C.sizeOf(13), kind: "region", note: `Primary region, ${region}` });
       masterRows.push({ name: "├─ Platform Landing Zone", cidr: C.cidr(regionBase, 16), addresses: 65536, kind: "block", note: `${hub.name} declares ${hub.prefixes.length} × /19 = ${C.fmt(hub.declared)} addresses; remainder plan-reserved (Section 3.0)` });
-      masterRows.push({ name: "├─ Reserved, platform growth", cidr: growth.cidr, addresses: growth.size, kind: "reserved", note: "Second hub / Identity VNet; never assign to spokes (Section 2)" });
+      if (minimal) {
+        masterRows.push({ name: "├─ Platform VNets", cidr: C.cidr(regionBase + 65536, 16), addresses: 65536, kind: "block", note: "Identity and Management, each in its own VNet peered to the hub; remainder plan-reserved (Section 3.4)" });
+        platformVnets.forEach(v => masterRows.push({ name: `&nbsp;&nbsp;&nbsp;&nbsp;${v.name}`, cidr: v.cidr, addresses: v.declared, kind: "pool", note: `${v.label}, ${v.subnets.filter(x => !x.reserved).length} active subnet${v.subnets.filter(x => !x.reserved).length === 1 ? "" : "s"}` }));
+      }
+      masterRows.push({ name: "├─ Reserved, platform growth", cidr: growth.cidr, addresses: growth.size, kind: "reserved", note: minimal ? "Second hub / further platform VNets; never assign to spokes (Section 2)" : "Second hub / Identity VNet; never assign to spokes (Section 2)" });
       masterRows.push({ name: "└─ Application Landing Zones", cidr: C.cidr(regionBase + 4 * 65536, 14), addresses: C.sizeOf(14), kind: "block", note: "Size-based pools below, environment lives in the name, not the pool" });
       pools.forEach(p => masterRows.push({ name: `&nbsp;&nbsp;&nbsp;&nbsp;${p.name} pool`, cidr: p.cidr, addresses: p.size, kind: "pool", note: p.note }));
     } else {
       if (hub.prefixes.length) masterRows.push({ name: hub.name, cidr: hub.prefixes[0], addresses: hub.declared, kind: "block", note: "Right-sized; extend online later (peering resync per change, Section 2.2)" });
+      platformVnets.forEach(v => masterRows.push({ name: v.name, cidr: v.cidr, addresses: v.declared, kind: "block", note: `${v.label} platform VNet, peered to the hub (Section 3.4)` }));
       pools.forEach(p => masterRows.push({ name: `${p.name} pool`, cidr: p.cidr, addresses: p.size, kind: "block", note: `${p.allocs.length} spokes · ${p.note}` }));
     }
     if (plan.region2) masterRows.push({ name: "Region 2 (reserved)", cidr: plan.region2.cidr, addresses: plan.region2.size, kind: "reserved", note: "Deploy with the identical internal template (Section 2.1)" });
@@ -1120,8 +1209,8 @@
     const sharedCidr = mode === "reference" ? C.cidr(regionBase + 8192, 19) : null;
     const mgmtCidr   = mode === "reference" ? C.cidr(regionBase + 16384, 19) : null;
     const sharedKeys = ["dnsin", "dnsout", "dc", "mon", "kv", "jump"];
-    const hasShared = sharedKeys.some(k => S[k] && cat.find(c => c.key === k).active);
-    const hasMgmt = svc.mgmt;
+    const hasShared = !minimal && sharedKeys.some(k => S[k] && cat.find(c => c.key === k).active);
+    const hasMgmt = !minimal && svc.mgmt;
     const va = "Virtual Appliance";
 
     /* Platform blocks steered through inspection from hub-side tables.
@@ -1136,7 +1225,7 @@
     const liveBlocks = (keys) => C.aggregate(keys
       .filter(k => S[k] && catByKey[k] && catByKey[k].active)
       .map(k => ({ base: S[k].base, prefix: catByKey[k].prefix })));
-    const sharedBlocks = mode === "reference" ? (hasShared ? [{ cidr: sharedCidr }] : []) : liveBlocks(sharedKeys);
+    const sharedBlocks = mode === "reference" ? (hasShared ? [{ cidr: sharedCidr }] : []) : (hasShared ? liveBlocks(sharedKeys) : []);
     const mgmtBlocks = mode === "reference" ? (hasMgmt ? [{ cidr: mgmtCidr }] : []) : (hasMgmt ? liveBlocks(["auto", "backup", "update"]) : []);
     const blockRoutes = (label, blocks, to, type) => blocks.map((b, i) =>
       route(blocks.length > 1 ? `${label}-${i + 1}` : label, b.cidr, type || va, type === "Virtual Network" ? "-" : to));
@@ -1157,8 +1246,16 @@
     /** one exact-prefix route per spoke VNet, equal prefix ties beat the
         peering system route. Scales to ~400 routes per table (1,000
         with AVNM-managed route tables).                                  */
-    const perSpoke = (toStr, type) => allAllocs.map(a =>
-      route(`To-${a.nameBase}`, a.cidr, type || va, type === "Virtual Network" ? "-" : toStr));
+    /* platform VNets (minimal layout) are peered to the hub exactly like spokes, so
+       hub-side tables need their exact prefix as well                             */
+    const perPlatform = (toStr, type, except) => platformVnets.filter(v => v.key !== except).map(v =>
+      route(`To-${v.nameBase}`, v.cidr, type || va, type === "Virtual Network" ? "-" : toStr));
+    const perSpoke = (toStr, type) => [...perPlatform(toStr, type), ...allAllocs.map(a =>
+      route(`To-${a.nameBase}`, a.cidr, type || va, type === "Virtual Network" ? "-" : toStr))];
+    /* where identity / shared-services clients come from, for NSG sources */
+    const platSrc = minimal ? platformVnets.map(v => v.cidr).join(", ") : sharedSrc;
+    const hasPlat = minimal ? platformVnets.length > 0 : hasShared;
+    const hubPe = !minimal && svc.pe && S.pe ? S.pe : null;     // a PE subnet inside the hub exists only in the classic layout
 
     /** spoke→hub steering: exact hub VNet prefixes (tie → UDR wins) */
     const hubExact = (toStr) => mode === "reference"
@@ -1207,11 +1304,11 @@
       }
 
       {
-        const r = [route("To-Internet", "0.0.0.0/0", va, nsTo), ...hubExact(ewTo)];
+        const r = [route("To-Internet", "0.0.0.0/0", va, nsTo), ...(minimal ? perPlatform(ewTo) : hubExact(ewTo))];
         spokesPrefixes.forEach((p, i) => r.push(route(spokesPrefixes.length > 1 ? `To-OtherSpokes-${i + 1}` : "To-OtherSpokes", p, va, ewTo)));
         r.push(...onpremRoutes(lateralHop));
-        if (S.bastion && svc.bastion) r.push(route("To-Bastion-Direct", S.bastion.cidr, "Virtual Network", "-"));
-        directReturnSubnets.forEach((cidr2, i) =>
+        if (!minimal && S.bastion && svc.bastion) r.push(route("To-Bastion-Direct", S.bastion.cidr, "Virtual Network", "-"));
+        (minimal ? [] : directReturnSubnets).forEach((cidr2, i) =>
           r.push(route(i === 0 ? "To-NVA-Internal-Direct" : `To-NVA-Internal-Direct-${i + 1}`, cidr2, "Virtual Network", "-")));
         /* Azure Firewall instances answer from their own addresses inside
            AzureFirewallSubnet whenever the firewall SNATs (DNAT publishing,
@@ -1219,12 +1316,14 @@
            straight back to the owning instance: the hub-prefix route would
            hand them to the firewall VIP instead, the asymmetric-routing
            mistake Microsoft documents for whole-hub-prefix spoke UDRs.    */
-        if (azfwDeployed && S.azfw) r.push(route("To-AzureFirewall-Direct", S.azfw.cidr, "Virtual Network", "-"));
+        if (!minimal && azfwDeployed && S.azfw) r.push(route("To-AzureFirewall-Direct", S.azfw.cidr, "Virtual Network", "-"));
         rts.push({ name: "RT-Spoke-Workloads", appliesTo: `every spoke subnet, instantiated per spoke as rt-<spoke>-<env>-${region}`, bgp: "Disabled", routes: r,
-          note: (mode === "reference" ? "To-Hub-* use the hub VNet's EXACT declared prefixes so the UDRs tie-break over the peering system routes and traffic is actually inspected; To-Hub-Plan keeps the /16 as an inspected black-hole for unassigned hub space (Section 3.0). " : "To-Hub matches the hub VNet's declared prefix exactly so the UDR overrides the peering route. ") +
+          note: minimal
+            ? "The hub holds connectivity only, so no route points at it: the DNS endpoints, Bastion and the inspectors' own addresses are reached over the peering system route and answer the same way. The 5.x exemptions (To-Bastion-Direct, To-NVA-Internal-Direct, To-AzureFirewall-Direct) are therefore gone. Platform VNets are not peered to spokes, so they are reached through the inspector like any other spoke (Section 3.4)."
+            : ((mode === "reference" ? "To-Hub-* use the hub VNet's EXACT declared prefixes so the UDRs tie-break over the peering system routes and traffic is actually inspected; To-Hub-Plan keeps the /16 as an inspected black-hole for unassigned hub space (Section 3.0). " : "To-Hub matches the hub VNet's declared prefix exactly so the UDR overrides the peering route. ") +
                 "To-Bastion-Direct keeps Bastion session returns off the inspection path (Bastion→VM traffic arrives direct, a steered return would be asymmetric and dropped). " +
                 (directReturnSubnets.length ? "To-NVA-Internal-Direct* let SNAT/DNAT return traffic reach the specific NVA instance directly, preventing asymmetry in active-active scenarios (Section 7.1). " : "") +
-                (azfwDeployed && S.azfw ? "To-AzureFirewall-Direct does the same for Azure Firewall: replies to firewall-SNAT'd flows go straight to the owning firewall instance instead of being steered to the firewall VIP by the hub-prefix route (Section 20)." : "") });
+                (azfwDeployed && S.azfw ? "To-AzureFirewall-Direct does the same for Azure Firewall: replies to firewall-SNAT'd flows go straight to the owning firewall instance instead of being steered to the firewall VIP by the hub-prefix route (Section 20)." : "")) });
       }
 
       /* ── Azure Firewall chain-slot route table ── */
@@ -1242,14 +1341,14 @@
                 route("To-Internet-via-NVA", "0.0.0.0/0", va, to),
                 ...perSpoke(to),
                 ...sharedRoutes(to), ...mgmtRoutes(to),
-                ...(svc.pe && S.pe ? [route("To-HubPE", S.pe.cidr, va, to)] : []),
+                ...(hubPe ? [route("To-HubPE", hubPe.cidr, va, to)] : []),
                 ...nvaMgmtRoutes(to),
                 ...onprem.map((o, i) => route(onprem.length > 1 ? `To-OnPremises-${i + 1}` : "To-OnPremises", o.cidr, va, to)),
               ]
             : [
                 ...perSpoke(to),
                 ...sharedRoutes(to), ...mgmtRoutes(to),
-                ...(svc.pe && S.pe ? [route("To-HubPE", S.pe.cidr, va, to)] : []),
+                ...(hubPe ? [route("To-HubPE", hubPe.cidr, va, to)] : []),
                 ...nvaMgmtRoutes(to),
                 ...onprem.map((o, i) => route(onprem.length > 1 ? `To-OnPremises-${i + 1}` : "To-OnPremises", o.cidr, va, to)),
               ],
@@ -1297,7 +1396,7 @@
         const lateralPrefixes = (to) => [
           ...perSpoke(to),
           ...sharedRoutes(to), ...mgmtRoutes(to),
-          ...(svc.pe && S.pe ? [route("To-HubPE", S.pe.cidr, va, to)] : []),
+          ...(hubPe ? [route("To-HubPE", hubPe.cidr, va, to)] : []),
           ...nvaMgmtRoutes(to),
           ...onprem.map((o, i) => route(onprem.length > 1 ? `To-OnPremises-${i + 1}` : "To-OnPremises", o.cidr, va, to)),
         ];
@@ -1343,7 +1442,7 @@
           route("To-Internet-Chain", "0.0.0.0/0", va, to),
           ...perSpoke(to),
           ...sharedRoutes(to), ...mgmtRoutes(to),
-          ...(svc.pe && S.pe ? [route("To-HubPE", S.pe.cidr, va, to)] : []),
+          ...(hubPe ? [route("To-HubPE", hubPe.cidr, va, to)] : []),
           ...nvaMgmtRoutes(to),
           ...onprem.map((o, i) => route(onprem.length > 1 ? `To-OnPremises-${i + 1}` : "To-OnPremises", o.cidr, va, to)),
         ];
@@ -1374,7 +1473,7 @@
         });
       }
 
-      if (hasShared || svc.dns) {
+      if (!minimal && (hasShared || svc.dns)) {
         rts.push({ name: "RT-Platform-Workloads", appliesTo: "DomainControllers, Monitoring, KeyVault, JumpServers + DNS Resolver subnets", bgp: "Disabled", routes: [
           ...perSpoke(ewTo),
           route("To-Internet", "0.0.0.0/0", va, nsTo),
@@ -1382,6 +1481,21 @@
         ], note: (svc.dns ? "DNS Resolver egress transits the firewall, it must explicitly allow outbound endpoint → Internet:53 and → on-prem DNS:53, or resolution fails silently (Section 3.2.2). " : "") +
                  "One exact-prefix route per spoke, a /14 summary would lose to the peering routes and silently bypass inspection (Section 7.6)." });
       }
+
+      /* minimal layout: one table per platform VNet. These VNets are peered only to the
+         hub, so the spoke pools can be routed as summaries (no peering route competes)
+         and the hub itself is reached over the peering route.                         */
+      platformVnets.forEach(v => {
+        rts.push({ name: v.key === "identity" ? "RT-Platform-Identity" : "RT-Platform-Management", appliesTo: `every subnet of ${v.name}, deployed as ${v.rtName}`, bgp: "Disabled", routes: [
+          route("To-Internet", "0.0.0.0/0", va, nsTo),
+          ...perPlatform(ewTo, null, v.key),
+          ...spokesPrefixes.map((p2, i) => route(spokesPrefixes.length > 1 ? `To-Spokes-${i + 1}` : "To-Spokes", p2, va, ewTo)),
+          ...onpremRoutes(lateralHop),
+          ...(v.subnets.some(x => x.key === "jump" && !x.reserved) ? nvaMgmtRoutes(ewTo) : []),
+        ], note: `${v.name} is peered only to the hub. Spokes, the other platform VNet and on-premises are reached through the East-West inspector, and hub-side tables carry this VNet's exact prefix, so the return leg crosses the same hop (Section 6.7). No route points at the hub: DNS endpoints, Bastion and the inspectors' own addresses use the peering route. ` +
+                 (isNVA && S.nvam && v.subnets.some(x => x.key === "jump" && !x.reserved) ? "To-NVA-Mgmt keeps admin sessions from the jump servers to the NVA management subnet symmetric with the replies RT-NVA-Mgmt steers back through the inspector. " : "") +
+                 "(Section 3.4)" });
+      });
 
       if (isNVA) {
         rts.push({ name: "RT-NVA-Mgmt", appliesTo: "Subnet-NVA-Management", bgp: "Disabled", routes: [
@@ -1482,7 +1596,7 @@
       const nsDst = nsInSubs.join(", ");
       const intRules = [rule(100, "AllowFromSpokes", "Inbound", spokesSrc, nsDst, "Any", "Any", "Allow")];
       let prio = 110;
-      if (hasShared) { intRules.push(rule(prio, "AllowFromSharedServices", "Inbound", sharedSrc, nsDst, "Any", "Any", "Allow")); prio += 10; }
+      if (hasPlat) { intRules.push(rule(prio, "AllowFromSharedServices", "Inbound", platSrc, nsDst, "Any", "Any", "Allow")); prio += 10; }
       if (nsInSubs.length > 1) {
         intRules.push(rule(115, "AllowFromChainSegments", "Inbound", nsDst, nsDst, "Any", "Any", "Allow"));
       }
@@ -1508,7 +1622,7 @@
     if (wantEWNVA && S.ewext && S.ewint) {
       const ewExtRules = [
         rule(100, "AllowFromSpokes", "Inbound", spokesSrc, S.ewext.cidr, "Any", "Any", "Allow"),
-        ...(hasShared ? [rule(110, "AllowFromSharedServices", "Inbound", sharedSrc, S.ewext.cidr, "Any", "Any", "Allow")] : []),
+        ...(hasPlat ? [rule(110, "AllowFromSharedServices", "Inbound", platSrc, S.ewext.cidr, "Any", "Any", "Allow")] : []),
         ...(nsEngine === "nva" && S.nsext && S.nsint ? [rule(120, "AllowFromNS", "Inbound", pairCidr(S.nsext, S.nsint), S.ewext.cidr, "Any", "Any", "Allow")] : []),
         rule(130, "AllowFromPlatform", "Inbound", platformSrc, S.ewext.cidr, "Any", "Any", "Allow"),
         ALLOW_LB, DENY_IN,
@@ -1525,7 +1639,7 @@
           rule(100, "AllowFromEWExternal", "Inbound", S.ewext.cidr, ewDst, "Any", "Any", "Allow"),
           rule(110, "AllowFromSpokes", "Inbound", spokesSrc, ewDst, "Any", "Any", "Allow"),
           ...(ewInSubs.length > 1 ? [rule(115, "AllowFromChainSegments", "Inbound", ewDst, ewDst, "Any", "Any", "Allow")] : []),
-          ...(hasShared ? [rule(120, "AllowFromSharedServices", "Inbound", sharedSrc, ewDst, "Any", "Any", "Allow")] : []),
+          ...(hasPlat ? [rule(120, "AllowFromSharedServices", "Inbound", platSrc, ewDst, "Any", "Any", "Allow")] : []),
           ...(chain === "ew" && S.azfw ? [rule(125, "AllowFromAzureFirewall", "Inbound", S.azfw.cidr, ewDst, "Any", "Any", "Allow")] : []),
           rule(130, "AllowFromPlatform", "Inbound", platformSrc, ewDst, "Any", "Any", "Allow"),
           ALLOW_LB, DENY_IN,
@@ -1544,7 +1658,7 @@
       }
       if (svc.mon && S.mon) r.push(rule(110, "AllowMonitoring", "Inbound", master.normalized, S.mon.cidr, "443", "TCP", "Allow"));
       if (svc.kv && S.kv) {
-        const kvSrcs = [ewSnatRange, sharedSrc, mgmtSrcBlocks].filter(Boolean).join(", ");
+        const kvSrcs = [ewSnatRange, platSrc, mgmtSrcBlocks].filter(Boolean).join(", ");
         r.push(rule(115, "AllowKeyVaultPE", "Inbound", kvSrcs, S.kv.cidr, "443", "TCP", "Allow"));
       }
       if (bastionRule) r.push(bastionRule);
@@ -1569,11 +1683,14 @@
     if (svc.mgmt) {
       const r = [];
       if (bastionRule) r.push(bastionRule);
-      const mgmtSrc = mode === "reference" && hub.prefixes.length ? hub.prefixes.join(", ") : platformSrc;
+      const mgmtSrc = minimal
+        ? ([...hub.prefixes, ...platformVnets.map(v => v.cidr)].join(", ") || platformSrc)
+        : (mode === "reference" && hub.prefixes.length ? hub.prefixes.join(", ") : platformSrc);
       r.push(rule(100, "AllowFromPlatform", "Inbound", mgmtSrc, "Any", "443", "TCP", "Allow"));
       r.push(ALLOW_LB, DENY_IN);
-      nsgs.push({ name: "NSG-Management", appliesTo: "Management section subnets", rules: r,
-        note: "Source scoped to the hub VNet's declared prefixes (not the /16 plan block), least privilege over unassigned space." });
+      nsgs.push({ name: "NSG-Management", appliesTo: minimal ? "AzureAutomation, BackupVault, UpdateManagement subnets (management VNet)" : "Management section subnets", rules: r,
+        note: minimal ? "Source scoped to the declared prefixes of the hub and the platform VNets, never a plan block: least privilege over unassigned space."
+          : "Source scoped to the hub VNet's declared prefixes (not the /16 plan block), least privilege over unassigned space." });
     }
 
     if (isNVA) {
@@ -1648,12 +1765,17 @@
       const r = [];
       if (totalSpokes > 0) r.push(rule(90, "AllowFromOwnSpoke", "Inbound", "<own spoke VNet CIDR>", "Subnet-PE", "443", "TCP", "Allow"));
       if (ewSnatRange) r.push(rule(100, "AllowFromInspection-SNAT", "Inbound", ewSnatRange, "Subnet-PE", "443", "TCP", "Allow"));
-      if (hasShared) r.push(rule(110, "AllowFromSharedServices", "Inbound", sharedSrc, "Subnet-PE", "443", "TCP", "Allow"));
-      onprem.forEach((o, i) => r.push(rule(120 + i, `AllowFromOnPrem${onprem.length > 1 ? "-" + (i + 1) : ""}`, "Inbound", o.cidr, "Subnet-PE", "443", "TCP", "Allow")));
+      if (hasPlat) r.push(rule(110, "AllowFromSharedServices", "Inbound", platSrc, "Subnet-PE", "443", "TCP", "Allow"));
+      /* classic: on-prem reaches the hub PE subnet directly (same VNet as the gateway).
+         minimal: the PE subnet sits in a peered VNet, so on-prem arrives post-SNAT like
+         everything else, unless there is no inspector at all                          */
+      if (!minimal || !ewSnatRange) onprem.forEach((o, i) => r.push(rule(120 + i, `AllowFromOnPrem${onprem.length > 1 ? "-" + (i + 1) : ""}`, "Inbound", o.cidr, "Subnet-PE", "443", "TCP", "Allow")));
       r.push(DENY_IN);
       nsgs.push({
-        name: "NSG-PrivateEndpoints", appliesTo: "Hub + spoke PE subnets",
-        note: "Rule 90 exists only on the per-spoke instantiation, with that spoke's own VNet CIDR substituted: intra-spoke traffic to the spoke's own private endpoints stays on the VNet system route (the spoke's own prefix is more specific than any UDR), arrives UN-SNAT'd, and was previously denied at 4096. Omit rule 90 on the hub PE subnet. Rule 100 matches the post-SNAT source, the LAST East-West chain element's internal range (Section 11.3/Section 19). Extend ports beyond 443 per service (e.g., 1433 for SQL PEs). Requires privateEndpointNetworkPolicies = Enabled. On-prem → HUB PE is intentionally direct (rule 120); on-prem → SPOKE PE arrives post-SNAT via rule 100.",
+        name: "NSG-PrivateEndpoints", appliesTo: minimal ? "Platform + spoke PE subnets" : "Hub + spoke PE subnets",
+        note: minimal
+          ? "Rule 90 exists only on the per-spoke instantiation, with that spoke's own VNet CIDR substituted: intra-spoke traffic to the spoke's own private endpoints stays on the VNet system route and arrives un-SNAT'd. On the platform PE subnet (management VNet) rule 110 plays that role. Rule 100 matches the post-SNAT source, the last East-West chain element's internal range (Section 11.3/Section 19): spokes, the other platform VNet and on-premises all arrive that way, so no on-prem rule is needed (Section 3.4). Extend ports beyond 443 per service (e.g., 1433 for SQL PEs). Requires privateEndpointNetworkPolicies = Enabled."
+          : "Rule 90 exists only on the per-spoke instantiation, with that spoke's own VNet CIDR substituted: intra-spoke traffic to the spoke's own private endpoints stays on the VNet system route (the spoke's own prefix is more specific than any UDR), arrives UN-SNAT'd, and was previously denied at 4096. Omit rule 90 on the hub PE subnet. Rule 100 matches the post-SNAT source, the LAST East-West chain element's internal range (Section 11.3/Section 19). Extend ports beyond 443 per service (e.g., 1433 for SQL PEs). Requires privateEndpointNetworkPolicies = Enabled. On-prem → HUB PE is intentionally direct (rule 120); on-prem → SPOKE PE arrives post-SNAT via rule 100.",
         rules: r,
       });
     }
@@ -1686,6 +1808,7 @@
           "Without central inspection, spoke↔spoke connectivity requires explicit direct peering per pair (peering is non-transitive).",
         totalSpokes > 100 ? "At this scale manage peering + flag drift with Azure Virtual Network Manager connectivity configurations instead of per-spoke IaC (Section 4.3)." : null,
         "Hub address-space changes require a peering resync on every spoke, online, but budget it into the change window (Section 2.2).",
+        platformVnets.length ? `Platform VNets (${platformVnets.map(v => v.name).join(", ")}) peer to the hub with the same flags as a spoke. They are never peered to spokes or to each other: that traffic transits the inspection point (Section 3.4).` : null,
       ].filter(Boolean),
     };
 
@@ -1697,16 +1820,18 @@
         "Link every privatelink.* zone to the Hub VNet only; spokes resolve via the inbound endpoint (set as their VNet DNS server), no per-spoke zone-link sprawl (Section 11.5.2).",
         onprem.length ? "On-prem DNS: add a conditional forwarder per privatelink.* zone → the inbound endpoint (Section 11.5.3)." : null,
         "Forwarding ruleset: explicit on-prem domains only, wildcard \".\" rules are prohibited with an ER gateway in the same VNet (Section 3.2.1).",
-        arch !== "none" ? "Firewall must explicitly allow outbound-endpoint DNS egress (UDP/TCP 53) or resolution fails silently (Section 3.2.2)." : null,
+        minimal ? "The resolver subnets carry no route table: spokes, platform VNets and on-premises reach the endpoints over system routes and the replies return the same way, so DNS queries are not inspected (Section 3.4)."
+          : arch !== "none" ? "Firewall must explicitly allow outbound-endpoint DNS egress (UDP/TCP 53) or resolution fails silently (Section 3.2.2)." : null,
       ].filter(Boolean),
       zones: ["privatelink.vaultcore.azure.net", "privatelink.blob.core.windows.net", "privatelink.database.windows.net", "privatelink.azurewebsites.net + scm", "privatelink.azurecr.io", "privatelink.monitor.azure.com (full AMPLS set)"],
     } : null;
 
     /* ════════ 13 · CAPACITY & GUARDRAILS ════════ */
-    const peerings = totalSpokes + (plan.region2 ? 1 : 0);
-    const erPrefixes = hub.prefixes.length + totalSpokes;
-    if (totalSpokes > 499) err("Hub peering limit exceeded", `${totalSpokes} spokes > the 500-peerings-per-VNet platform limit (practical ceiling ≈ 499). Plan a second hub VNet or Virtual WAN (Section 15.4).`);
-    else if (totalSpokes >= 400) warn("Approaching hub peering ceiling", `${totalSpokes} spokes, at ~400 begin planning a second hub VNet (platform-growth space) or the Virtual WAN re-evaluation (Section 15.4).`);
+    const peeredVnets = totalSpokes + platformVnets.length;          // every VNet peered to the hub
+    const peerings = peeredVnets + (plan.region2 ? 1 : 0);
+    const erPrefixes = hub.prefixes.length + peeredVnets;
+    if (peeredVnets > 499) err("Hub peering limit exceeded", `${totalSpokes} spokes > the 500-peerings-per-VNet platform limit (practical ceiling ≈ 499). Plan a second hub VNet or Virtual WAN (Section 15.4).`);
+    else if (peeredVnets >= 400) warn("Approaching hub peering ceiling", `${totalSpokes} spokes, at ~400 begin planning a second hub VNet (platform-growth space) or the Virtual WAN re-evaluation (Section 15.4).`);
     if (conn.expressRoute && erPrefixes > 1000) err("ER advertisement limit", `${erPrefixes} prefixes advertised to on-prem exceeds the 1,000 ER private-peering limit (Section 15.4). Keep spokes single-prefix, summarise the hub + spoke prefixes with the gateway's Advertised Gateway Prefixes (summarizedGatewayPrefixes), or split across hubs.`);
     else if (conn.expressRoute && erPrefixes > 800) info("ER advertisement approaching the limit, summarise with Advertised Gateway Prefixes",
       `${erPrefixes} prefixes (hub + 1 per spoke) advance toward the 1,000-prefix ER private-peering limit (Section 15.4). Set the VPN/ExpressRoute gateway's Advertised Gateway Prefixes (summarizedGatewayPrefixes) so it advertises a summary of the hub address space and covered spoke prefixes instead of every individual prefix, the sanctioned lever for staying under the limit without renumbering, especially where multiple hubs share the same ExpressRoute circuits (Section 2.1).`);
@@ -1727,8 +1852,8 @@
         { label: "Spokes", value: String(totalSpokes), sub: `${C.fmt(pools.reduce((a, p) => a + p.used, 0))} addresses allocated`, accent: true },
       ],
       guardrails: [
-        { name: "VNet peerings on the hub", value: `${peerings} / 500`, status: totalSpokes > 499 ? "err" : totalSpokes >= 400 ? "warn" : "ok", note: `${totalSpokes} spoke peering${totalSpokes === 1 ? "" : "s"}${plan.region2 ? " + 1 reserved for the future Region-2 hub-hub peering (Section 2.1)" : ""}, binding platform constraint, practical ceiling ≈ 499 spokes per regional hub (Section 15.4)` },
-        conn.expressRoute ? { name: "ER prefixes advertised to on-prem", value: `${erPrefixes} / 1,000`, status: erPrefixes > 1000 ? "err" : erPrefixes > 800 ? "warn" : "ok", note: `${hub.prefixes.length} hub prefix${hub.prefixes.length > 1 ? "es" : ""} + 1 per spoke, keep spokes single-prefix, or summarise with the gateway's Advertised Gateway Prefixes (summarizedGatewayPrefixes) (Section 15.4)` } : null,
+        { name: "VNet peerings on the hub", value: `${peerings} / 500`, status: peeredVnets > 499 ? "err" : peeredVnets >= 400 ? "warn" : "ok", note: `${totalSpokes} spoke peering${totalSpokes === 1 ? "" : "s"}${platformVnets.length ? ` + ${platformVnets.length} platform VNet${platformVnets.length === 1 ? "" : "s"}` : ""}${plan.region2 ? " + 1 reserved for the future Region-2 hub-hub peering (Section 2.1)" : ""}, binding platform constraint, practical ceiling ≈ 499 spokes per regional hub (Section 15.4)` },
+        conn.expressRoute ? { name: "ER prefixes advertised to on-prem", value: `${erPrefixes} / 1,000`, status: erPrefixes > 1000 ? "err" : erPrefixes > 800 ? "warn" : "ok", note: `${hub.prefixes.length} hub prefix${hub.prefixes.length > 1 ? "es" : ""}${platformVnets.length ? ` + ${platformVnets.length} platform VNet${platformVnets.length === 1 ? "" : "s"}` : ""} + 1 per spoke, keep spokes single-prefix, or summarise with the gateway's Advertised Gateway Prefixes (summarizedGatewayPrefixes) (Section 15.4)` } : null,
         { name: "UDRs per route table (max)", value: `${maxRoutes} / ${maxRoutes > 400 ? "1,000 (AVNM)" : "400"}`, status: maxRoutes > 1000 ? "err" : maxRoutes > 400 ? "warn" : "ok",
           note: "Per-spoke exact-prefix routes grow hub-side tables by 1 route per spoke, default 400 UDRs/table, 1,000 with AVNM-managed route tables (Section 15.4)" },
         ...tiers.flatMap(t => {
@@ -1758,6 +1883,32 @@
       ].filter(Boolean),
     };
 
+    /* ════════ 14 · LANDING ZONE INVENTORY (CAF view) ════════
+       One row per part of the landing zone, so every planned VNet, and every part
+       that deliberately has none, is visible in one place.                       */
+    {
+      const names = (list) => list.filter(x => !x.reserved).map(x => x.name.replace(/^Subnet-/, "")).join(", ");
+      const lz = [];
+      lz.push({ zone: "Platform", area: "Connectivity", vnet: hub.prefixes.length ? hub.name : "none", cidr: hub.prefixes.join(" + ") || "-", kind: hub.prefixes.length ? "vnet" : "none",
+        note: !hub.prefixes.length ? "No hub component selected"
+          : minimal ? "Hub: gateways, inspection, Bastion, DNS resolver. No workload"
+          : "Hub: connectivity plus the identity, shared-services and management subnets (5.x layout)" });
+      [["identity", "Identity", ["dc"]], ["management", "Management", ["mon", "kv", "jump", "auto", "backup", "update"]]].forEach(([k, area, keys]) => {
+        const v = platformVnets.find(x => x.key === k);
+        const inHubSubs = hub.subnets.filter(x => keys.includes(x.key));
+        if (v) lz.push({ zone: "Platform", area, vnet: v.name, cidr: v.cidr, kind: "vnet", note: `Own VNet, peered to the hub only: ${names(v.subnets)}` });
+        else if (!minimal && names(inHubSubs)) lz.push({ zone: "Platform", area, vnet: `inside ${hub.name}`, cidr: "-", kind: "inhub", note: `5.x layout: ${names(inHubSubs)} are subnets of the hub, not a VNet of their own (Section 3.4)` });
+        else lz.push({ zone: "Platform", area, vnet: "none", cidr: "-", kind: "none", note: "No service of this part is enabled" });
+      });
+      lz.push({ zone: "Platform", area: "Security", vnet: "none", cidr: "-", kind: "none", note: "Microsoft Sentinel and Defender for Cloud need no address space. If a security tool ever needs a VNet, take it from the platform block (Section 3.4)" });
+      const corp = allAllocs.filter(a => a.type !== "online");
+      const poolsOf = (list) => [...new Set(pools.filter(q => q.allocs.some(a => list.includes(a))).map(q => q.cidr))].join(", ") || "-";
+      lz.push({ zone: "Application", area: "Corp", vnet: `${corp.length} spoke VNet${corp.length === 1 ? "" : "s"}`, cidr: poolsOf(corp), kind: corp.length ? "vnets" : "none", note: "Peered to the hub, private, inspected (Section 22.1.2)" });
+      lz.push({ zone: "Application", area: "Online", vnet: `${onlineAllocs.length} spoke VNet${onlineAllocs.length === 1 ? "" : "s"}`, cidr: poolsOf(onlineAllocs), kind: onlineAllocs.length ? "vnets" : "none", note: "Like Corp, plus an Application Gateway subnet for public inbound (Section 22.1.2)" });
+      lz.push({ zone: "Sandbox", area: "Sandbox", vnet: `${sandboxIn.length} isolated VNet${sandboxIn.length === 1 ? "" : "s"}`, cidr: plan.sandbox ? `${plan.sandbox.block} (reused)` : "-", kind: sandboxIn.length ? "isolated" : "none", note: "Never peered, never routed, outside the address plan (Section 22.1.2)" });
+      plan.landingZones = lz;
+    }
+
     plan.summary = {
       arch: tierLabel,
       hybrid: [conn.expressRoute && "ExpressRoute", conn.vpn && "VPN"].filter(Boolean).join(" + ") || "None",
@@ -1768,6 +1919,7 @@
       onpremCount: onprem.length,
       region,
       nsHop: plan.nsHop, ewHop: plan.ewHop, mode,
+      layout, platformVnets: platformVnets.length,
     };
 
     return plan;
