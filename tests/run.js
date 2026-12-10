@@ -1491,7 +1491,7 @@ section("Scenario 15, the inbound path as a chain, management subnet per tier (I
   {
     const bad = mk(st => { st.security.ns = { groups: [G("D", "inbound"), G("B", "both"), G("F", "chain")] }; }).p;
     const e = bad.msgs.find(m => m.level === "err" && /B cannot pass inbound traffic on/.test(m.title));
-    ok(bad.hasErrors && e && e.field === "security" && /Make B the last inbound hop, or take it off the inbound path/.test(e.text),
+    ok(bad.hasErrors && e && e.field === "security" && /Set D to In 1 and B to In 2\. Or set the In position of B to – to take it off the inbound path/.test(e.text),
        "the first outbound hop cannot hand inbound traffic on: blocked, with the fix named", errs(bad).join("; "));
     const fixed = mk(st => { st.security.ns = { groups: [G("B", "both"), G("D", "inbound"), G("F", "chain")] }; }).p;
     const fns = tierOf(fixed, "ns"), fg = (n) => fns.groups.find(x => x.display === n);
@@ -1626,6 +1626,28 @@ section("Scenario 16, each path has its own order (IP Plan 6.4)");
     ok(ns.groups.map(g => g.display).join() === "E,B,F,A,C,D", "groups are listed outbound hops first, then inbound-only groups in inbound order", ns.groups.map(g => g.display).join());
     const again = E6.buildPlan(Object.assign(E6.defaultState(), JSON.parse(X.designJson(s, "x")).state));
     ok(again.inbound.groups.join() === p.inbound.groups.join() && JSON.stringify(again.routeTables) === JSON.stringify(p.routeTables), "saving and reopening it changes nothing");
+  }
+
+  /* ── a refused order says which positions to set, and setting them is enough ── */
+  {
+    const V = (role, inPos) => Object.assign({ kind: "vmss", min: 2, max: 4, name: "", role }, inPos ? { inPos } : {});
+    const bad = mk(st => { st.security.ns = { groups: [V("both", 1), V("chain"), V("both", 2)] }; }).p;
+    const e = bad.msgs.find(m => m.level === "err" && /cannot pass inbound traffic on/.test(m.title));
+    ok(bad.hasErrors && e && /In positions count from the Internet, so this inbound path enters at North-South hop 1, which hands it to North-South hop 3\./.test(e.text) &&
+       /Set North-South hop 3 to In 1 and North-South hop 1 to In 2\./.test(e.text) && e.field === "security",
+       "inner layer given In 1: refused, with the reason and the two positions to set", e && e.text.slice(-170));
+    ok(bad.msgs.filter(m => m.level === "err").length === 1 && !bad.msgs.some(m => m.level === "warn" && /faces the Internet/.test(m.title)),
+       "one finding for one mistake: no extra warning about the same hop");
+    const good = mk(st => { st.security.ns = { groups: [V("both", 2), V("chain"), V("both", 1)] }; }).p;
+    ok(!good.hasErrors && good.inbound.groups.join("→") === "North-South hop 3→North-South hop 1" && !good.msgs.some(m => m.level === "warn" && /tier:/.test(m.title)) &&
+       tierOf(good, "ns").groups.filter(g => g.extSubnet).map(g => g.display).join() === "North-South hop 3",
+       "setting exactly those positions gives a valid design, without warnings, with one Internet-facing hop");
+    const three = mk(st => { st.security.ns = { groups: [V("both", 1), V("both", 2), V("both", 3)] }; }).p;
+    const e3 = three.msgs.find(m => m.level === "err" && /cannot pass inbound traffic on/.test(m.title));
+    ok(e3 && /Set North-South hop 2 to In 1, North-South hop 3 to In 2 and North-South hop 1 to In 3\./.test(e3.text), "three hops in the wrong order: all three positions are named", e3 && e3.text.slice(-200));
+    const single = mk(st => { st.security.arch = "single"; st.security.ns = { groups: [G("X", "both"), G("Y", "chain")] }; }).p;
+    const es = single.msgs.find(m => m.level === "err" && /X cannot take inbound/.test(m.title));
+    ok(es && /Set the In position of X to –\. For inbound through this tier, put Y, the last hop, on the inbound path/.test(es.text), "single tier: the error names the hop that can take inbound instead", es && es.text.slice(-200));
   }
 
   /* ── orderGroups: the one rule the engine and the UI share ── */
