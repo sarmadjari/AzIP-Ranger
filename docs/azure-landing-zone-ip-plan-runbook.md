@@ -55,7 +55,10 @@ The IP Plan is **one specification published as three files**. Section numbers a
 - [ ] Deploy East-West NVAs (active-active) with 2 NICs each
 - [ ] Configure East-West NVA SNAT for spoke traffic (Section 6.5)
 - [ ] **Verify** the DNS resolver subnets have **no** route table: name resolution is direct and needs no firewall rule (Section 3.2.2)
-- [ ] Create all ILBs with HA ports; leave Floating IP off unless the vendor's design requires it (Section 6.4)
+- [ ] Create all ILBs with HA ports; set Floating IP as the vendor's template does (Sections 6.4, 6.8)
+- [ ] Enable IP forwarding on every NVA data NIC; set accelerated networking as the vendor documents (Section 6.8)
+- [ ] Check the vendor points of Section 6.8: probe port and reply path, interface order, state-sync link, egress SNAT capacity, zones
+- [ ] Azure Firewall chained into the East-West or the single tier: set Private IP ranges (SNAT) to `255.255.255.255/32` on the Firewall Policy (Section 20)
 - [ ] Configure health probes (TCP 443 or custom port)
 - [ ] Create Application Security Groups (ASGs)
 
@@ -188,7 +191,8 @@ The IP Plan is **one specification published as three files**. Section numbers a
 2. Verify every transit rule has destination `Any` and a source that covers the sender
 3. Verify `AllowFromOnPrem` on the lateral inspector: sessions started on-premises arrive with their on-premises address
 4. Verify IP forwarding is enabled on the NVA NICs
-5. Verify Floating IP is off, or, where the vendor requires it, that the VIP is configured on a loopback interface
+5. Verify Floating IP matches the vendor's template. With it on, the appliance must own the frontend address (Section 6.4)
+6. Verify the appliance answers the health probe from `168.63.129.16` through the NIC the probe arrived on (Section 6.8)
 
 ### 18.7 Azure Bastion Deployment Fails
 
@@ -242,3 +246,13 @@ The IP Plan is **one specification published as three files**. Section numbers a
 2. With network rules, force SNAT toward the private-endpoint subnets in the Firewall Policy (Section 6.5)
 3. Verify the private-endpoint NSG admits `AzureFirewallSubnet` (rule 100, Section 11.3)
 4. Verify `privateEndpointNetworkPolicies` is **Enabled**, so the route to the firewall applies
+
+### 18.12 Flows Through a Chained Azure Firewall Open Halfway and Reset
+
+**Symptom**: with Azure Firewall chained into the East-West or the single tier, connections between spokes or to on-premises start and then reset; the firewall log shows the request and no reply
+
+**Checklist**:
+1. Verify Private IP ranges (SNAT) on the Firewall Policy is `255.255.255.255/32`: without it the reply returns to the hop before the firewall and goes around it (Section 20)
+2. Verify the firewall is not the first hop of that chain: its own route table would send replies for a workload on to the next hop (Section 20)
+3. Verify no route covers `AzureFirewallSubnet` itself: replies are addressed to a firewall instance, not to the firewall's private IP
+4. Check effective routes on both sides: traffic in both directions must pass through the same firewall

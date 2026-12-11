@@ -658,8 +658,11 @@
   }
   const tierNames = (k) => {
     const single = state.security.arch === "single";
-    return E.groupNames(k === "ns" && single ? "fw" : k, k === "ew" ? "East-West" : single ? "Inspection" : "North-South", state.security[k].groups);
+    return E.groupNames(k === "ns" && single ? "fw" : k, k === "ew" ? "East-West" : single ? "Inspection" : "North-South", E.planGroups(state.security, k));
   };
+  /* what the group rows depend on besides the groups themselves: the architecture, and whether
+     an Azure Firewall closes the single tier (it then takes inbound, IP Plan 20)            */
+  const tierShape = () => `${state.security.arch}|${E.planGroups(state.security, "ns").some(g => g.outboundOnly) ? "closed" : "open"}`;
   /* the two paths written out, in the order traffic crosses them */
   function renderTierPaths(k) {
     const el = $(`#${k}-paths`);
@@ -670,7 +673,7 @@
     const single = state.security.arch === "single";
     if (k === "ew") { el.innerHTML = outs.length > 1 ? `<b>Chain</b> spokes, on-premises → ${outs.join(" → ")} → destination` : ""; return; }
     el.innerHTML = `<b>${single ? "Chain" : "Out"}</b> workloads → ${outs.join(" → ") || "no hop"} → ${single ? "Internet, spokes" : "Internet"}<br>` +
-      `<b>In</b> ${ins.length ? `Internet → ${ins.join(" → ")} → workloads` : "not through these NVAs"}`;
+      `<b>In</b> ${ins.length ? `Internet → ${ins.join(" → ")} → workloads` : E.planGroups(state.security, "ns").some(g => g.outboundOnly) ? "Internet → Azure Firewall → workloads" : "not through these NVAs"}`;
   }
 
   function renderTierGroups(k) {
@@ -681,12 +684,12 @@
     wrap.innerHTML = "";
     /* names and positions on both paths come from the engine, so a hint never drifts from the plan */
     const single = state.security.arch === "single";
-    wrap.dataset.arch = state.security.arch;
+    wrap.dataset.arch = tierShape();
     const internet = k === "ns";                       // the tier that faces the Internet
     tier.groups = E.orderGroups(tier.groups);          // display order: outbound hops, inbound-only groups, proxies
     const named = tierNames(k);
     renderTierPaths(k);
-    const nOut = tier.groups.filter(onOut).length, nIn = tier.groups.filter(onIn).length;
+    const nOut = tier.groups.filter(onOut).length, nIn = named.filter(n => n.inIdx !== null).length;
     const opts = (n, cur) => `<option value="0"${cur ? "" : " selected"}>–</option>` +
       Array.from({ length: n }, (_, i) => `<option value="${i + 1}"${cur === i + 1 ? " selected" : ""}>${i + 1}</option>`).join("");
     tier.groups.forEach((g, gi) => {
@@ -713,6 +716,10 @@
         ? ["clients address it directly", "On neither path: no route points here. Clients address it themselves, for example an explicit proxy."]
         : [[outSide[0], inSide[0]].filter(Boolean).join(" · "), [outSide[1], inSide[1]].filter(Boolean).join(" ")];
       const outPos = n.chainIdx || 0, inPos = n.inIdx || 0;
+      /* the firewall closes this tier and faces the Internet: the group serves outbound only */
+      const outOnly = internet && onIn(g) && n.inIdx === null;
+      const inTip = outOnly ? "The Azure Firewall is the last hop of this tier and faces the Internet, so inbound lands on it. This group serves outbound only."
+        : "Position on the inbound path, counted from the Internet. – takes the group off it.";
       const outLabel = internet ? (single ? "Chain" : "Out") : "Hop";
       row.innerHTML =
         `<div class="tier-head">
@@ -725,7 +732,7 @@
          </div>
          <div class="tier-head adv">
            <label class="pos-field" title="${internet ? "Position on the outbound path, counted from the workloads. – takes the group off it." : "Position in the chain. – takes the group out of it."}"><span>${outLabel}</span><select class="g-out" aria-label="Group ${gi + 1}, position on the ${internet ? "outbound path" : "chain"}">${opts(nOut + (outPos ? 0 : 1), outPos)}</select></label>
-           ${internet ? `<label class="pos-field" title="Position on the inbound path, counted from the Internet. – takes the group off it."><span>In</span><select class="g-in" aria-label="Group ${gi + 1}, position on the inbound path">${opts(nIn + (inPos ? 0 : 1), inPos)}</select></label>` : ""}
+           ${internet ? `<label class="pos-field" title="${inTip}"><span>In</span><select class="g-in" aria-label="Group ${gi + 1}, position on the inbound path"${outOnly ? " disabled" : ""}>${opts(nIn + (inPos ? 0 : 1), inPos)}</select></label>` : ""}
            <span class="hint g-side" title="${esc(sideTip)}">${esc(side)}</span>
          </div>
          <div class="tier-controls">` +
@@ -776,7 +783,7 @@
     ["ns", "ew"].forEach(k => {
       const t = state.security[k];
       const gw = $(`#${k}-groups`);
-      if (t && Array.isArray(t.groups) && gw && (gw.childElementCount !== t.groups.length || gw.dataset.arch !== arch)) renderTierGroups(k);
+      if (t && Array.isArray(t.groups) && gw && (gw.childElementCount !== t.groups.length || gw.dataset.arch !== tierShape())) renderTierGroups(k);
     });
     $("#nva-config").hidden = !(arch === "dual" || arch === "single");
     $("#tier-ns").hidden = !(arch === "dual" || arch === "single");
@@ -853,11 +860,14 @@
     if (chained) {
       const tierKey = arch === "single" ? "ns" : (state.security.azfwTier === "ew" ? "ew" : "ns");
       const gs = ((state.security[tierKey] && state.security[tierKey].groups) || []).filter(g => ["chain", "both"].includes(groupRole(g)));
-      const cur = clampInt(state.security.azfwPos, 1, gs.length + 1, 1);
+      /* a chain that carries lateral traffic (East-West, single tier) cannot start with the
+         firewall: its own route table would send replies back into the chain (IP Plan 20) */
+      const first = (arch === "single" || tierKey === "ew") && gs.length ? 2 : 1;
+      const cur = clampInt(state.security.azfwPos, first, gs.length + 1, first);
       state.security.azfwPos = cur;
       const nameOf = (g, i) => (g && g.name && g.name.trim()) || `group ${i + 1}`;
-      $("#azfw-pos").innerHTML = Array.from({ length: gs.length + 1 }, (_, i) => {
-        const pp = i + 1;
+      $("#azfw-pos").innerHTML = Array.from({ length: gs.length + 2 - first }, (_, i) => {
+        const pp = i + first;
         const lbl = pp === 1 ? `1, first hop (before ${nameOf(gs[0], 0)})`
           : pp === gs.length + 1 ? `${pp}, last hop (after ${nameOf(gs[gs.length - 1], gs.length - 1)})`
           : `${pp}, after ${nameOf(gs[pp - 2], pp - 2)}`;

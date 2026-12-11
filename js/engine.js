@@ -142,6 +142,21 @@
     });
   }
 
+  /** the groups of a tier as the plan uses them, for the one case where the plan departs from
+      the saved roles: an Azure Firewall that closes the single tier faces the Internet, so a
+      group of the outbound chain serves outbound only there (IP Plan 20). Returns copies with
+      `outboundOnly` set on such a group; the saved design keeps its roles.                  */
+  function planGroups(security, key) {
+    const sec = security || {};
+    const groups = ((sec[key] && sec[key].groups) || []).filter(Boolean).map(g => Object.assign({}, g));
+    if (key !== "ns" || sec.arch !== "single" || !sec.azfwAdd) return groups;
+    const outs = groups.filter(g => isOutRole(roleOf(g, "fw"))).length;
+    const first = outs ? 2 : 1;
+    if (clampI(sec.azfwPos, first, outs + 1, first) !== outs + 1) return groups;
+    groups.forEach(g => { if (roleOf(g, "fw") === "both") { g.role = "chain"; g.outboundOnly = true; delete g.inPos; } });
+    return groups;
+  }
+
   /* spoke sizes, overridable via config.js (AZIP_CONFIG.spokeSizes) */
   const CFG = (typeof self !== "undefined" && self.AZIP_CONFIG) ||
               (typeof globalThis !== "undefined" && globalThis.AZIP_CONFIG) || null;
@@ -402,7 +417,23 @@
     const ewCfg = normTier(sec.ew, sec.ewCount, sec.ewMode);
     const chainCfg = chain === "ew" ? ewCfg : nsCfg;
     const chainLast = chain ? chainCfg.groups.filter(g => !g.standalone).length + 1 : 0; // slots = chained groups + 1
-    const chainPos = chain ? clampI(sec.azfwPos, 1, Math.max(chainLast, 1), 1) : 1;
+    /* A chain that carries lateral traffic (the East-West tier, the single tier) cannot start
+       with the firewall. Replies to a workload leave AzureFirewallSubnet through the same route
+       table that forwards workload-bound traffic to the next hop, so they would re-enter the
+       chain, and Azure Firewall drops a flow whose reply goes around it. Hop 2 is the first
+       slot that works. The North-South chain has no such limit: its table carries 0.0.0.0/0 only. */
+    const chainLateral = chain === "ew" || chain === "fw";
+    const chainMin = chainLateral && chainLast >= 2 ? 2 : 1;
+    const chainPos = chain ? clampI(sec.azfwPos, chainMin, Math.max(chainLast, 1), chainMin) : 1;
+    const chainMoved = chainMin === 2 && clampI(sec.azfwPos, 1, chainLast, 1) === 1;
+    /* single tier closed by the firewall: the firewall is the Internet-side element, and every
+       NVA hop hands workload-bound traffic on toward it. A hop of the outbound chain cannot
+       also face the Internet there, so it serves outbound only and inbound lands on the firewall. */
+    const outboundOnly = new Set();
+    if (chain === "fw" && chainPos === chainLast) {
+      nsCfg.groups.forEach(g => { if (g.role === "both") { g.role = "chain"; outboundOnly.add(g); } });
+      if (outboundOnly.size) nsCfg.groups = orderGroups(nsCfg.groups);
+    }
     /* a 6.2 design ticked "publish inbound" instead of giving a group that role: its
        Internet-side hop then takes both directions (unless a firewall closes the chain) */
     if (sec.nsInbound && !(chain && chain !== "ew" && chainPos === chainLast) && !nsCfg.groups.some(g => isInRole(g.role))) {
@@ -448,12 +479,14 @@
     const azfwMgmtOn = !!sec.azfwMgmt || azfwForced;
     const azfwMgmtActive = azfwDeployed ? azfwMgmtOn : (isNVA && sec.azfwReserve);
     const azfwPurpose = azfwDeployed
-      ? (chain === "fw" ? "Azure Firewall (chained in front of the NVA tier)"
+      ? (chain === "fw" ? "Azure Firewall (chained into the NVA tier)"
         : chain ? `Azure Firewall (chained into ${chain === "ns" ? "North-South egress" : "East-West"})`
         : "Azure Firewall")
       : "Azure Firewall (reserved exit ramp)";
 
     const cat = [];
+    /* without central inspection no route table is planned, so no subnet names one */
+    const NO_RT = "None (system routes)";
     const add = (key, section, name, prefix, purpose, rt, nsg, opts) =>
       cat.push(Object.assign({ key, section, name, prefix, purpose, rt: rt || "-", nsg: nsg || "-" }, opts));
     /* DNS resolver endpoints: connectivity, anchored in the gap after Bastion so the address
@@ -468,10 +501,10 @@
     /* identity and management services: right-sized subnets of their platform VNet,
        planned only while that VNet is ticked                                       */
     const addP = (key, vnetKey, name, prefix, purpose, nsg, active) =>
-      add(key, vnetKey, name, prefix, purpose, `RT-Platform-${vnetKey === "identity" ? "Identity" : "Management"}`, nsg,
+      add(key, vnetKey, name, prefix, purpose, arch === "none" ? NO_RT : `RT-Platform-${vnetKey === "identity" ? "Identity" : "Management"}`, nsg,
         { active: !!active && !!platOn[vnetKey], vnet: vnetKey });
 
-    add("gw",      "conn", "GatewaySubnet",                  26, "VPN / ExpressRoute gateways", "RT-GatewaySubnet", "None (not supported)", { active: wantGw });
+    add("gw",      "conn", "GatewaySubnet",                  26, "VPN / ExpressRoute gateways", arch === "none" ? NO_RT : "RT-GatewaySubnet", "None (not supported)", { active: wantGw });
     add("rs",      "conn", "RouteServerSubnet",              26, "Azure Route Server",          "None (not supported)", "None (not supported)", { active: wantRS });
     add("azfw",    "conn", "AzureFirewallSubnet",            26, azfwPurpose, chain && chainPos < chainLast ? "RT-AzureFirewallSubnet" : "None", "None (not supported)", { active: azfwSubnetActive, deployed: azfwDeployed });
     add("azfwm",   "conn", "AzureFirewallManagementSubnet",  26, "Azure Firewall mgmt (forced tunneling)", "None (Azure-managed)", "None (not supported)", { active: azfwMgmtActive, deployed: azfwDeployed && azfwMgmtOn });
@@ -542,7 +575,7 @@
     add("pe", "management", "Subnet-PrivateEndpoints-Platform", 25, "Private endpoints of platform services: Key Vault, Azure Monitor private link, Automation, Storage", "None (PE return traffic bypasses UDRs)", "NSG-PrivateEndpoints-Platform", { active: svc.pe && !!platOn.management, vnet: "management" });
     /* Security subscription: needs addresses only for its own tooling (log collectors,
        scanners, SOAR workers) and for the private endpoints of the security workspace */
-    add("sectools", "security", "Subnet-SecurityTools", 26, "Security tooling: log collectors, scanners, SOAR workers", "RT-Platform-Security", "NSG-Security", { active: !!platOn.security, vnet: "security" });
+    add("sectools", "security", "Subnet-SecurityTools", 26, "Security tooling: log collectors, scanners, SOAR workers", arch === "none" ? NO_RT : "RT-Platform-Security", "NSG-Security", { active: !!platOn.security, vnet: "security" });
     add("secpe", "security", "Subnet-PrivateEndpoints-Security", 26, "Private endpoints of the security workspace and tools", "None (PE return traffic bypasses UDRs)", "NSG-PrivateEndpoints-Security", { active: !!platOn.security, vnet: "security" });
 
     /* ════════ 5 · PLACE THE HUB ════════ */
@@ -874,6 +907,14 @@
           "The Azure Firewall is the Internet-side element of this chain, so inbound lands on its public IP through DNAT rules. No public load balancer is planned. Azure Firewall source-NATs what it DNATs, so replies return to it (Section 20).",
           "security");
       }
+      const outOnly = groups.filter(g => outboundOnly.has(g.cfg)).map(g => g.display);
+      if (outOnly.length) {
+        info(`${label} tier: ${andList(outOnly)} ${outOnly.length === 1 ? "serves" : "serve"} outbound only`,
+          `The Azure Firewall is the last hop of this tier, so it faces the Internet and every NVA hop hands workload-bound traffic on toward it. ${andList(outOnly)} cannot also receive Internet inbound there, and ${outOnly.length === 1 ? "is" : "are"} planned on the outbound chain only` +
+          (inPath.length ? "." : ": inbound lands on the firewall's public IP.") +
+          ` Set the In position of ${andList(outOnly)} to – to match, or add a group that is on the inbound path only (Section 19.4).`,
+          "security");
+      }
 
       const t = {
         key, label, groups, chainLen: groups.length, nChain: chainedG.length, nIn: inPath.length,
@@ -1006,9 +1047,21 @@
       const exit = chain === "ew" ? "destination (VNet)" : chain === "fw" ? "destination / Internet" : "Internet";
       info(`Chained inspection, Azure Firewall at hop ${chainPos} of ${chainLast}`,
         `Order: ${order} → ${exit}. Workload route tables target only hop 1; each segment's subnet route table (RT-AzureFirewallSubnet for the firewall, the chain-segment RTs for NVA groups) steers traffic to the NEXT hop at the fabric layer, and every segment SNATs so returns retrace the chain. ` +
-        (chain === "ew" ? "Keep the firewall's default no-SNAT for RFC 1918 so downstream NVAs see true sources; the tier's NVA SNAT preserves return symmetry via the spoke direct-return routes. Note returns intentionally bypass the firewall (forward-leg policy), enable always-SNAT (255.255.255.255/32) on the Firewall Policy if full bidirectional firewall visibility is required." :
+        (chainLateral ? "Lateral traffic crosses the firewall here, so it must source-NAT private destinations as well (see the warning)." :
           chainPos === chainLast ? "As the last hop the firewall egresses natively and SNATs to its public IP." :
           "The firewall SNATs to its private range so its segment's returns retrace it."));
+      if (chainLateral) {
+        warn("Azure Firewall in this chain must always source-NAT",
+          "Azure Firewall drops a flow whose reply does not pass through it, and on network rules it does not source-NAT traffic to private ranges. Every other hop of this chain translates, so without SNAT on the firewall the reply would return to the hop before it and go around the firewall. Set Private IP ranges (SNAT) to 255.255.255.255/32 on the Firewall Policy, so the firewall always translates and replies return to it. " +
+          (chainPos === chainLast ? "Workloads then see AzureFirewallSubnet as the source, and the NSGs in this plan admit that range. " : "The hops after it see AzureFirewallSubnet as the source. ") +
+          "(Sections 6.5 and 20).",
+          "security");
+      }
+      if (chainMoved) {
+        warn(`Azure Firewall planned as hop 2 of the ${chain === "ew" ? "East-West" : "inspection"} chain`,
+          "This design has the firewall as the first hop of a chain that carries lateral traffic. That cannot work: replies to a workload leave AzureFirewallSubnet through the same route table that forwards workload-bound traffic to the next hop, so they would re-enter the chain instead of reaching the client. The firewall is planned as hop 2. Set its position to 2 or later to match (Section 20).",
+          "security");
+      }
     }
 
     /* Microsoft-aligned chain-depth guidance (see HA NVA guide) */
@@ -1036,7 +1089,9 @@
         "Default outbound access is retired for new VNets (API ≥ 31 Mar 2026): without a firewall/NVA, every spoke needs explicit egress, NAT Gateway per subnet or instance public IPs (Section 12.6). Spoke↔spoke also requires direct peering per pair (no transit).");
     }
     if (wantRS && !isNVA) {
-      info("Route Server without NVAs", "Route Server exists to exchange BGP routes with NVAs, with no NVA tier it usually has no peer.");
+      info("Route Server without NVAs", conn.expressRoute && conn.vpn
+        ? "With no NVA tier Route Server has no BGP peer in Azure. It still has one job here: with branch-to-branch enabled it gives transit between the ExpressRoute and the VPN gateway, which Azure does not provide otherwise. Remove it if that transit is not wanted."
+        : "Route Server exchanges BGP routes with NVAs and gives transit between ExpressRoute and VPN gateways. With no NVA tier and a single gateway type it has no peer.");
     }
     if (svc.dns && conn.expressRoute) {
       warn("ExpressRoute FastPath must stay OFF",
@@ -1513,11 +1568,12 @@
     /* post-SNAT source seen by destinations of inspected lateral traffic:
        the LAST East-West chain NVA group's internal subnet (or the
        firewall subnet when Azure Firewall is the lateral engine)        */
-    /* the range the last lateral NVA group forwards from: its internal subnet, or hop 1's
-       forward subnet when a chained Azure Firewall follows it. The firewall keeps private
-       sources (no SNAT toward private ranges by default), so that range reaches the destination */
-    const fwdRangeOf = (g) => g && (g.chainIdx === 1 && /-Forward$/.test(g.extName || "") ? g.extSubnet : g.intSubnet);
-    const ewSnatRange = ewEngine === "nva" ? fwdRangeOf(ewLastG) : (ewEngine === "azfw" ? (S.azfw && S.azfw.cidr) : null);
+    /* A chained Azure Firewall on a lateral path must translate too (always-SNAT), or the reply
+       would go around it and it would drop the flow. When it closes the chain, destinations
+       therefore see AzureFirewallSubnet; otherwise the last NVA group's internal subnet.      */
+    const fwClosesLateral = chainLateral && chainPos === chainLast && !!S.azfw;
+    const ewSnatRange = ewEngine === "nva" ? (fwClosesLateral ? S.azfw.cidr : (ewLastG && ewLastG.intSubnet))
+      : (ewEngine === "azfw" ? (S.azfw && S.azfw.cidr) : null);
     /* every NVA internal subnet a spoke may need to reach directly
        (SNAT/DNAT return paths must bypass the inspection ILBs)          */
     const directReturnSubnets = [];
@@ -1767,6 +1823,8 @@
        leave the destination open; a rule that named the subnet itself would match nothing
        but traffic addressed to the appliance, and DenyAllInbound would drop all transit.   */
     const TRANSIT = "Any";
+    /* a design without routed spokes yet has no spoke range to admit */
+    const fromSpokes = (prio, dst) => spokesSrc ? [rule(prio, "AllowFromSpokes", "Inbound", spokesSrc, dst, "Any", "Any", "Allow")] : [];
     const pairCidr = (a, b) => (a && b && b.base === a.base + 256 && a.base % 512 === 0) ? C.cidr(a.base, 23) : (a && b ? `${a.cidr}, ${b.cidr}` : null);
 
     if (svc.bastion) {
@@ -1793,11 +1851,11 @@
       nsgs.push({
         name: extName, appliesTo: FW_EXT,
         note: publicLbs.length
-          ? `Inbound publishing through ${publicLbs[0].name}: keep only the ports the NVAs actually terminate, one per load-balancing rule. HTTP(S) applications belong behind an Application Gateway (WAF) in an Online spoke. On-prem traffic never enters here; it arrives via the GatewaySubnet (Section 9.2).`
+          ? `Inbound publishing through ${publicLbs[0].name}: keep only the ports the NVAs actually terminate, one per load-balancing rule. The destination is open on purpose: without Floating IP a packet arrives addressed to the NIC, with Floating IP, which several vendor templates turn on, to the public frontend address. HTTP(S) applications belong behind an Application Gateway (WAF) in an Online spoke. On-prem traffic never enters here; it arrives via the GatewaySubnet (Section 9.2).`
           : "No Internet inbound is planned through these NVAs, so nothing is allowed in: replies to outbound flows return on NSG flow state. Publishing inbound here adds a public load balancer and its rules (Section 9.2).",
         rules: publicLbs.length ? [
-          rule(100, "AllowHTTPS-Inbound", "Inbound", "Internet", S.nsext.cidr, "443", "TCP", "Allow"),
-          rule(110, "AllowHTTP-Inbound", "Inbound", "Internet", S.nsext.cidr, "80", "TCP", "Allow"),
+          rule(100, "AllowHTTPS-Inbound", "Inbound", "Internet", "Any", "443", "TCP", "Allow"),
+          rule(110, "AllowHTTP-Inbound", "Inbound", "Internet", "Any", "80", "TCP", "Allow"),
           ALLOW_LB, DENY_IN,
         ] : [DENY_IN],
       });
@@ -1807,7 +1865,7 @@
       const nsInNames = nsTier2 ? [...new Set(nsTier2.groups.map(g => g.intName))] : [FW_INT];
       if (arch === "single" && S.nsintfwd) { nsInSubs.push(S.nsintfwd.cidr); nsInNames.push("Subnet-FW-Forward"); }
       const nsOwn = nsInSubs.join(", ");
-      const intRules = [rule(100, "AllowFromSpokes", "Inbound", spokesSrc, TRANSIT, "Any", "Any", "Allow")];
+      const intRules = [...fromSpokes(100, TRANSIT)];
       let prio = 110;
       if (hasPlat) { intRules.push(rule(prio, "AllowFromSharedServices", "Inbound", platSrc, TRANSIT, "Any", "Any", "Allow")); prio += 10; }
       if (nsInSubs.length > 1) {
@@ -1842,7 +1900,7 @@
 
     if (wantEWNVA && S.ewint) {
       const ewExtRules = !(ewExtOn && S.ewext) ? null : [
-        rule(100, "AllowFromSpokes", "Inbound", spokesSrc, S.ewext.cidr, "Any", "Any", "Allow"),
+        ...fromSpokes(100, S.ewext.cidr),
         ...(hasPlat ? [rule(110, "AllowFromSharedServices", "Inbound", platSrc, S.ewext.cidr, "Any", "Any", "Allow")] : []),
         ...(nsEngine === "nva" && S.nsext && S.nsint ? [rule(120, "AllowFromNS", "Inbound", pairCidr(S.nsext, S.nsint), S.ewext.cidr, "Any", "Any", "Allow")] : []),
         rule(130, "AllowFromPlatform", "Inbound", platformSrc, S.ewext.cidr, "Any", "Any", "Allow"),
@@ -1858,7 +1916,7 @@
         name: "NSG-EW-Internal", appliesTo: ewInNames.join(", "),
         rules: [
           ...(ewExtOn && S.ewext ? [rule(100, "AllowFromEWExternal", "Inbound", S.ewext.cidr, ewDst, "Any", "Any", "Allow")] : []),
-          rule(110, "AllowFromSpokes", "Inbound", spokesSrc, TRANSIT, "Any", "Any", "Allow"),
+          ...fromSpokes(110, TRANSIT),
           ...(ewInSubs.length > 1 ? [rule(115, "AllowFromChainSegments", "Inbound", ewDst, TRANSIT, "Any", "Any", "Allow")] : []),
           ...(hasPlat ? [rule(120, "AllowFromSharedServices", "Inbound", platSrc, TRANSIT, "Any", "Any", "Allow")] : []),
           ...(chain === "ew" && S.azfw ? [rule(125, "AllowFromAzureFirewall", "Inbound", S.azfw.cidr, TRANSIT, "Any", "Any", "Allow")] : []),
@@ -2007,8 +2065,9 @@
     {
       const peRules = (dst, own) => {
         const r = [];
-        if (own) r.push(rule(90, "AllowFromOwnSpoke", "Inbound", "<own spoke VNet CIDR>", dst, "443", "TCP", "Allow"));
         if (ewSnatRange) r.push(rule(100, "AllowFromInspection-SNAT", "Inbound", ewSnatRange, dst, "443", "TCP", "Allow"));
+        /* Azure accepts priorities from 100 to 4096 */
+        if (own) r.push(rule(105, "AllowFromOwnSpoke", "Inbound", "<own spoke VNet CIDR>", dst, "443", "TCP", "Allow"));
         /* platform clients reach a spoke's endpoints through the inspector, post-SNAT: rule 100.
            Only without an inspector can they arrive with their own address                    */
         if (hasPlat && (!own || !ewSnatRange)) r.push(rule(110, "AllowFromSharedServices", "Inbound", platSrc, dst, "443", "TCP", "Allow"));
@@ -2022,7 +2081,7 @@
         : ewSnatRange ? "Rule 100 matches the post-SNAT source, the range the last lateral inspector forwards from: spokes, other platform VNets and on-premises all arrive that way, so no on-prem rule is needed (Section 11.3). " : "";
       const tail = "Extend ports beyond 443 per service (e.g., 1433 for SQL private endpoints). Requires privateEndpointNetworkPolicies = Enabled.";
       if (totalSpokes > 0) nsgs.push({ name: "NSG-Spoke-PE", appliesTo: `private-endpoint subnets of spokes, instantiated per spoke as nsg-pe-<spoke>-<env>-${region}`, rules: peRules("Subnet-PE", true),
-        note: "Rule 90 carries that spoke's own VNet CIDR: traffic inside a spoke to its own private endpoints stays on the VNet system route and arrives un-SNAT'd. " + snatNote + tail });
+        note: "Rule 105 carries that spoke's own VNet CIDR: traffic inside a spoke to its own private endpoints stays on the VNet system route and arrives un-SNAT'd. " + snatNote + tail });
       [["pe", "NSG-PrivateEndpoints-Platform", "Subnet-PrivateEndpoints-Platform", svc.pe && platformVnets.some(v => v.key === "management")],
        ["secpe", "NSG-PrivateEndpoints-Security", "Subnet-PrivateEndpoints-Security", platformVnets.some(v => v.key === "security")]].forEach(([k, name, subnet, on]) => {
         if (!on || !S[k]) return;
@@ -2248,5 +2307,5 @@
     return plan;
   }
 
-  return { buildPlan: buildPlanChecked, defaultState, groupNames, orderGroups };
+  return { buildPlan: buildPlanChecked, defaultState, groupNames, orderGroups, planGroups };
 }));

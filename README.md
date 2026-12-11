@@ -47,6 +47,7 @@ AzIP-Ranger/
 │   └── config.js     # Default regions, environments, and dropdown values
 ├── tests/
 │   ├── run.js        # Engine tests + effective-route (LPM) simulator: `node tests/run.js`
+│   ├── sweep.js      # Design sweep: thousands of option combinations, each checked for overlaps, Azure rules and packet admission hop by hop: `node tests/sweep.js`
 │   └── fixtures/     # Pinned design files the tests replay
 ├── tools/
 │   ├── generate.js       # Headless export from a saved design (.json → .md / .csv)
@@ -71,6 +72,7 @@ No dependencies, plain Node:
 
 ```bash
 node tests/run.js
+node tests/sweep.js
 ```
 
 The suite replays the generated route tables through a longest-prefix-match simulator and checks that every documented flow is inspected and symmetric (forward and return leg through the same hop). Report exports are blocked while a design has errors.

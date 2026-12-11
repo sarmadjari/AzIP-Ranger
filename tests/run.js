@@ -136,7 +136,7 @@ ok(lpm(ew2Eff, "10.0.5.4").via === "intra-vnet", "ew2 returns to the previous se
 /* NSG fixes */
 section("Scenario 1, NSG fixes");
 const pe = nsg("NSG-Spoke-PE"), pePlat = nsg("NSG-PrivateEndpoints-Platform");
-ok(pe.rules.some(r => r.name === "AllowFromOwnSpoke" && r.prio === 90) && !pePlat.rules.some(r => r.name === "AllowFromOwnSpoke"),
+ok(pe.rules.some(r => r.name === "AllowFromOwnSpoke" && r.prio === 105) && !pePlat.rules.some(r => r.name === "AllowFromOwnSpoke"),
    "per-spoke PE NSG allows the spoke's own workloads; the platform one has no such rule");
 ok(pe.rules.some(r => r.name === "AllowFromInspection-SNAT" && r.src === "10.0.12.0/24"),
    "PE SNAT rule tracks the LAST EW chain segment", JSON.stringify(pe.rules.find(r => r.prio === 100)));
@@ -1719,10 +1719,11 @@ section("Scenario 17, flow walk: the NSG at every hop admits what the route tabl
         if (chained || tier.key === "ns" || [...spokeCidrs, ...peCidrs].some(c => ipIn(dst, c))) seen = at(fwdCidr, 4);
         table = p.routeTables.find(r => r.name === subs.find(s => s.cidr === fwdCidr).rt);
       } else if (p.azfw && p.azfw.ip === hit.via) {
-        /* forced tunnelling source-NATs Internet-bound traffic to the firewall's own range;
-           private destinations keep their source (no SNAT toward private ranges by default) */
+        /* forced tunnelling source-NATs Internet-bound traffic to the firewall's own range. In a
+           chain that carries lateral traffic the plan requires always-SNAT, so the firewall
+           translates private destinations too; alone it keeps the client's address there   */
         const priv = ipIn(dst, p.masterRows[0].cidr) || p.onprem.some(o => ipIn(dst, o.cidr));
-        if (p.azfw.chain && p.azfw.chain !== "ew" && !priv) seen = p.azfw.ip;
+        if (p.azfw.chain === "ew" || p.azfw.chain === "fw" || (p.azfw.chain && !priv)) seen = p.azfw.ip;
         table = p.routeTables.find(r => r.name === "RT-AzureFirewallSubnet");
       } else break;
     }
@@ -1774,9 +1775,9 @@ section("Scenario 17, flow walk: the NSG at every hop admits what the route tabl
     ["single tier, two hops", s => { s.security.arch = "single"; s.security.ns.groups = two(); }],
     ["dual, firewall first on North-South", s => { s.security.azfwAdd = true; s.security.azfwTier = "ns"; s.security.azfwPos = 1; }],
     ["dual, firewall last on North-South", s => { s.security.azfwAdd = true; s.security.azfwTier = "ns"; s.security.azfwPos = 2; }],
-    ["dual, firewall first on East-West", s => { s.security.azfwAdd = true; s.security.azfwTier = "ew"; s.security.azfwPos = 1; }],
+    ["dual, firewall asked first on East-West (planned as hop 2)", s => { s.security.azfwAdd = true; s.security.azfwTier = "ew"; s.security.azfwPos = 1; }],
     ["dual, firewall last on East-West", s => { s.security.azfwAdd = true; s.security.azfwTier = "ew"; s.security.azfwPos = 2; }],
-    ["single tier, firewall first", s => { s.security.arch = "single"; s.security.azfwAdd = true; s.security.azfwPos = 1; }],
+    ["single tier, firewall asked first (planned as hop 2)", s => { s.security.arch = "single"; s.security.azfwAdd = true; s.security.azfwPos = 1; }],
     ["single tier, firewall last", s => { s.security.arch = "single"; s.security.azfwAdd = true; s.security.azfwPos = 2; }],
     ["dual, two East-West hops, firewall between them", s => { s.security.ew.groups = two(); s.security.azfwAdd = true; s.security.azfwTier = "ew"; s.security.azfwPos = 2; }],
     ["dual, management subnet per tier", s => { s.security.nvaMgmtSplit = true; }],
@@ -1831,10 +1832,11 @@ section("Scenario 18, firewall guards, post-SNAT sources and the forward subnet 
   ok(!hubSub(forced, "AzureFirewallManagementSubnet").reserved && has(forced, "info", /AzureFirewallManagementSubnet is planned/) &&
      forced.routeTables.find(r => r.name === "RT-AzureFirewallSubnet").routes.some(r => r.prefix === "0.0.0.0/0"),
      "firewall first on North-South, management subnet unticked: it is planned anyway, with the reason");
-  const lateral = mk(s => { s.security.azfwAdd = true; s.security.azfwTier = "ew"; s.security.azfwPos = 1; s.security.azfwMgmt = false; });
+  const two18 = () => [{ kind: "vm", count: 2 }, { kind: "vm", count: 2 }];
+  const lateral = mk(s => { s.security.ew.groups = two18(); s.security.azfwAdd = true; s.security.azfwTier = "ew"; s.security.azfwPos = 2; s.security.azfwMgmt = false; });
   ok(hubSub(lateral, "AzureFirewallManagementSubnet").reserved && !has(lateral, "info", /AzureFirewallManagementSubnet is planned/) &&
      !lateral.routeTables.find(r => r.name === "RT-AzureFirewallSubnet").routes.some(r => r.prefix === "0.0.0.0/0"),
-     "firewall first on East-West: no default route on its subnet, so the tick box decides");
+     "firewall between two East-West hops: no default route on its subnet, so the tick box decides");
   const ticked = mk(s => { s.security.azfwAdd = true; s.security.azfwTier = "ns"; s.security.azfwPos = 1; });
   ok(!has(ticked, "info", /AzureFirewallManagementSubnet is planned/), "no finding when the management subnet was selected anyway");
 
@@ -1843,12 +1845,26 @@ section("Scenario 18, firewall guards, post-SNAT sources and the forward subnet 
   const fwd = fwLast.routeTables.find(r => r.name === "RT-EW-Forward");
   ok(hubSub(fwLast, "Subnet-EW-Forward").cidr === "10.0.8.0/24" && fwd && fwd.routes.every(r => r.nextHop.startsWith("10.0.0.132")) && hubSub(fwLast, "Subnet-EW-Internal").cidr === "10.0.5.0/24",
      "one East-West group, firewall after it: Subnet-EW-Forward is planned after the anchors and steers to the firewall");
-  ok(nsgN(fwLast, "NSG-Spoke-PE").rules.find(r => r.prio === 100).src === "10.0.8.0/24" && nsgN(fwLast, "NSG-Spoke-Web").rules[0].src.includes("10.0.8.0/24"),
-     "the firewall keeps private sources, so workloads see the forward subnet: private-endpoint and web rules name it");
+  ok(nsgN(fwLast, "NSG-Spoke-PE").rules.find(r => r.prio === 100).src === "10.0.0.128/26" && nsgN(fwLast, "NSG-Spoke-Web").rules[0].src.includes("10.0.0.128/26") &&
+     nsgN(fwLast, "NSG-JumpServers").rules.some(r => r.name === "AllowAdminViaInspection" && r.src === "10.0.0.128/26"),
+     "the firewall closes the lateral chain and always source-NATs: workloads, private endpoints and jump servers see AzureFirewallSubnet");
+  ok(has(fwLast, "warn", /Azure Firewall in this chain must always source-NAT/) && has(single18(), "warn", /must always source-NAT/) &&
+     !has(mk(s => { s.security.azfwAdd = true; s.security.azfwTier = "ns"; s.security.azfwPos = 2; }), "warn", /must always source-NAT/) && !has(fw, "warn", /must always source-NAT/),
+     "a firewall in a chain that carries lateral traffic gets the always-SNAT warning; a North-South chain and a firewall-only design do not");
+  /* Azure Firewall drops a flow whose reply goes around it. As hop 1 of a lateral chain its own
+     route table would send the reply for a workload on to the next hop                       */
   const fwFirst = mk(s => { s.security.azfwAdd = true; s.security.azfwTier = "ew"; s.security.azfwPos = 1; });
-  ok(!hubSub(fwFirst, "Subnet-EW-Forward") && nsgN(fwFirst, "NSG-Spoke-PE").rules.find(r => r.prio === 100).src === "10.0.5.0/24",
-     "firewall before the group: no forward subnet, the post-SNAT source is the group's internal subnet");
-  const single = mk(s => { s.security.arch = "single"; s.security.azfwAdd = true; s.security.azfwPos = 2; });
+  ok(fwFirst.azfw.chainPos === 2 && has(fwFirst, "warn", /Azure Firewall planned as hop 2 of the East-West chain/) && fwFirst.ewHop.ip === "10.0.5.100" &&
+     !fwFirst.routeTables.some(r => r.name === "RT-AzureFirewallSubnet") && hubSub(fwFirst, "Subnet-EW-Forward"),
+     "firewall asked as hop 1 of the East-West chain: planned as hop 2, with the reason; workloads enter at the NVA group");
+  const fwFirstNs = mk(s => { s.security.azfwAdd = true; s.security.azfwTier = "ns"; s.security.azfwPos = 1; });
+  ok(fwFirstNs.azfw.chainPos === 1 && !has(fwFirstNs, "warn", /planned as hop 2/) && fwFirstNs.nsHop.ip === "10.0.0.132",
+     "the North-South chain may start with the firewall: its table carries only the default route");
+  const mid = mk(s => { s.security.ew.groups = two18(); s.security.azfwAdd = true; s.security.azfwTier = "ew"; s.security.azfwPos = 2; });
+  ok(mid.azfw.chainPos === 2 && !has(mid, "warn", /planned as hop 2/) && nsgN(mid, "NSG-Spoke-PE").rules.find(r => r.prio === 100).src === "10.0.8.0/24",
+     "firewall between two East-West hops stays where it is; the last NVA group is what workloads see");
+  function single18() { return mk(s => { s.security.arch = "single"; s.security.azfwAdd = true; s.security.azfwPos = 2; }); }
+  const single = single18();
   ok(hubSub(single, "Subnet-FW-Forward") && single.routeTables.find(r => r.name === "RT-FW-Forward").routes.some(r => r.prefix === "0.0.0.0/0" && r.nextHop.startsWith("10.0.0.132")),
      "single tier, firewall after the group: Subnet-FW-Forward hands everything to the firewall");
 
@@ -1869,6 +1885,68 @@ section("Scenario 18, firewall guards, post-SNAT sources and the forward subnet 
      "NVA management egress is admitted to the North-South tier, unless it is out-of-band");
   ok(mk(s => { s.onprem = []; }).nsgs.every(n => n.rules.every(r => r.name !== "AllowFromOnPrem")), "no on-prem network: no on-prem rule");
   ok(E6.defaultState().azure.rev === "6.5", "a new design carries the revision it was planned with");
+}
+
+/* ════════ scenario 19: what the design sweep found ════════════════ */
+section("Scenario 19, readiness sweep: Azure limits, vendor templates and empty designs (IP Plan 6.5)");
+{
+  const mk = (mut) => { const s = E.defaultState(); if (mut) mut(s); return E.buildPlan(s); };
+  const has = (p, lv, re) => p.msgs.some(m => m.level === lv && re.test(m.title));
+  const nsgN = (p, n) => p.nsgs.find(x => x.name === n);
+  const two = () => [{ kind: "vm", count: 2 }, { kind: "vm", count: 2 }];
+
+  /* Azure accepts NSG priorities from 100 to 4096 */
+  const shapes = [mk(), mk(s => { s.security.arch = "single"; }), mk(s => { s.security.arch = "azfw"; }), mk(s => { s.security.arch = "none"; }),
+                  mk(s => { s.security.ew.groups = two(); s.platform.security = true; s.spokes.push({ id: 9, name: "shop", env: "prod", size: "M", type: "online" }); })];
+  ok(shapes.every(p => p.nsgs.every(n => n.rules.every(r => r.prio >= 100 && r.prio <= 4096))), "every NSG rule has a priority Azure accepts (100 to 4096)");
+  ok(shapes.every(p => p.nsgs.every(n => ["Inbound", "Outbound"].every(d => { const ps = n.rules.filter(r => r.dir === d).map(r => r.prio); return new Set(ps).size === ps.length; }))),
+     "no NSG repeats a priority in one direction");
+  const pe = nsgN(mk(), "NSG-Spoke-PE");
+  ok(pe.rules.map(r => r.prio).join(",") === "100,105,4096" && /Rule 105 carries/.test(pe.note), "the per-spoke private-endpoint NSG numbers its own-spoke rule 105 and says so");
+
+  /* the external NSG admits a published port whether or not the vendor template turns Floating IP on */
+  const ext = nsgN(mk(), "NSG-NS-External");
+  ok(ext.rules.filter(r => /Inbound$/.test(r.name) && r.src === "Internet").length === 2 && ext.rules.filter(r => r.src === "Internet").every(r => r.dst === "Any") && /Floating IP/.test(ext.note),
+     "published ports: source Internet, destination open, so a frontend address is admitted as well as the NIC");
+  ok(nsgN(mk(s => { s.security.ns.groups = [{ kind: "vm", count: 2, role: "chain" }]; }), "NSG-NS-External").rules.length === 1, "no inbound path: the external NSG still admits nothing");
+
+  /* a design without routed spokes has no spoke range to admit */
+  const empty = mk(s => { s.azure.mode = "auto"; s.spokes = []; });
+  ok(!empty.hasErrors && empty.nsgs.every(n => n.rules.every(r => String(r.src).trim() !== "" && String(r.dst).trim() !== "")) && !nsgN(empty, "NSG-EW-Internal").rules.some(r => r.name === "AllowFromSpokes"),
+     "Auto layout without spokes: no rule with an empty source, and no AllowFromSpokes");
+  ok(nsgN(mk(s => { s.spokes = []; }), "NSG-EW-Internal").rules.some(r => r.name === "AllowFromSpokes" && r.src === "10.4.0.0/14"), "Reference layout without spokes keeps the pool range");
+
+  /* without inspection no route table is planned, so no subnet names one */
+  const none = mk(s => { s.security.arch = "none"; });
+  const noneSubs = [...none.hub.subnets, ...none.platformVnets.flatMap(v => v.subnets)].filter(x => !x.reserved);
+  ok(noneSubs.every(x => !/^RT-/.test(x.rt)) && none.hub.subnets.find(x => x.name === "GatewaySubnet").rt === "None (system routes)", "no central inspection: every subnet shows None instead of a route table that is not planned");
+  ok([mk(), mk(s => { s.security.arch = "azfw"; })].every(p => [...p.hub.subnets, ...p.platformVnets.flatMap(v => v.subnets)].filter(x => !x.reserved && /^RT-/.test(x.rt)).every(x => p.routeTables.some(r => r.name === x.rt))),
+     "with inspection every route table a subnet names is planned");
+
+  /* single tier closed by the firewall: the firewall faces the Internet */
+  const closed = mk(s => { s.security.arch = "single"; s.security.azfwAdd = true; s.security.azfwPos = 2; });
+  ok(!closed.hasErrors && closed.inbound.via === "azfw" && !closed.publicLbs.length && has(closed, "info", /serves outbound only/) &&
+     closed.nva.tiers[0].groups[0].extName === "Subnet-FW-Forward" && nsgN(closed, "NSG-FW-External").rules.length === 1,
+     "single tier, firewall last, group on both paths: the group serves outbound only and inbound lands on the firewall");
+  const closedIn = mk(s => { s.security.arch = "single"; s.security.azfwAdd = true; s.security.azfwPos = 2; s.security.ns.groups = [{ kind: "vm", count: 2, role: "chain" }, { kind: "vm", count: 2, role: "inbound" }]; });
+  ok(!closedIn.hasErrors && closedIn.inbound.via === "nva" && closedIn.publicLbs.length === 1 && !has(closedIn, "info", /serves outbound only/) &&
+     closedIn.nva.tiers[0].groups.find(g => g.role === "inbound").extName === "Subnet-FW-External",
+     "the same tier with a group on the inbound path only: that group faces the Internet in Subnet-FW-External");
+  const state19 = E.defaultState(); state19.security.arch = "single"; state19.security.azfwAdd = true; state19.security.azfwPos = 2; state19.security.ns.groups = [{ kind: "vm", count: 2, role: "both" }];
+  E.buildPlan(state19);
+  ok(state19.security.ns.groups[0].role === "both", "the caller's design is not rewritten: the role stays as saved");
+  /* the UI reads the same rule the plan applies, so its positions cannot drift from the plan */
+  const pg = E6.planGroups(state19.security, "ns"), pgNames = E6.groupNames("fw", "Inspection", pg);
+  ok(pg[0].outboundOnly === true && pg[0].role === "chain" && pgNames[0].inIdx === null && closed.nva.tiers[0].groups[0].inIdx === null, "planGroups gives the UI the same answer: the group is on the outbound chain only");
+  const open19 = E.defaultState(); open19.security.arch = "single";
+  ok(!E6.planGroups(open19.security, "ns").some(g => g.outboundOnly) && !E6.planGroups(Object.assign({}, state19.security, { arch: "dual" }), "ns").some(g => g.outboundOnly),
+     "without a firewall closing the single tier, planGroups returns the roles as saved");
+
+  /* Route Server without NVAs still has a job when both gateway types exist */
+  const rs = mk(s => { s.security.arch = "azfw"; s.connectivity.routeServer = true; });
+  const rsVpn = mk(s => { s.security.arch = "azfw"; s.connectivity.routeServer = true; s.connectivity.expressRoute = false; });
+  const rsText = (p) => (p.msgs.find(m => m.title === "Route Server without NVAs") || {}).text || "";
+  ok(/transit between the ExpressRoute and the VPN gateway/.test(rsText(rs)) && /has no peer/.test(rsText(rsVpn)), "Route Server without NVAs: transit between ExpressRoute and VPN is named when both gateways exist");
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
