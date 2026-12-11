@@ -79,7 +79,7 @@
     "4":   ["CAF: plan for IP addressing, spoke sizing", MS + "azure/cloud-adoption-framework/ready/azure-best-practices/plan-for-ip-addressing"],
     "4.3": ["VNet peering, gateway transit & forwarded traffic", MS + "azure/virtual-network/virtual-network-peering-overview"],
     "5":   ["HA NVAs behind Standard Load Balancer", MS + "azure/architecture/networking/guide/network-virtual-appliance-high-availability"],
-    "6":   ["HA NVAs, symmetry, Floating IP, SNAT", MS + "azure/architecture/networking/guide/network-virtual-appliance-high-availability"],
+    "6":   ["HA NVAs, symmetry, SNAT", MS + "azure/architecture/networking/guide/network-virtual-appliance-high-availability"],
     "6.5": ["Azure Firewall SNAT private IP ranges", MS + "azure/firewall/snat-private-range"],
     "7":   ["User-defined routes overview", MS + "azure/virtual-network/virtual-networks-udr-overview"],
     "8":   ["VPN Gateway settings, BGP & route propagation", MS + "azure/vpn-gateway/vpn-gateway-about-vpn-gateway-settings"],
@@ -277,6 +277,12 @@
       setTimeout(() => toast("This design had identity and management services inside the hub. They are now planned in their own VNets: check the new addresses on the IP Plan tab."), 0);
     }
     st.azure.layout = "minimal";
+    // IP Plan 6.5 corrected NSG rules and dropped route entries; no address moved. Say so once
+    // for a design saved before it, because what was exported earlier no longer matches.
+    if (st.azure.rev !== "6.5") {
+      setTimeout(() => toast("IP Plan 6.5 changed NSGs and a few route tables in this design: inspector rules, one NSG per VNet. No address moved. Export again before you deploy."), 0);
+    }
+    st.azure.rev = "6.5";
     const pf = st.platform || {};
     st.platform = { identity: pf.identity !== false && st.services.dc !== false, management: pf.management !== false, security: pf.security === true };
     // IP Plan 6.2: Key Vault endpoints share the platform private-endpoint subnet, and the Backup
@@ -652,8 +658,11 @@
   }
   const tierNames = (k) => {
     const single = state.security.arch === "single";
-    return E.groupNames(k === "ns" && single ? "fw" : k, k === "ew" ? "East-West" : single ? "Inspection" : "North-South", state.security[k].groups);
+    return E.groupNames(k === "ns" && single ? "fw" : k, k === "ew" ? "East-West" : single ? "Inspection" : "North-South", E.planGroups(state.security, k));
   };
+  /* what the group rows depend on besides the groups themselves: the architecture, and whether
+     an Azure Firewall closes the single tier (it then takes inbound, IP Plan 20)            */
+  const tierShape = () => `${state.security.arch}|${E.planGroups(state.security, "ns").some(g => g.outboundOnly) ? "closed" : "open"}`;
   /* the two paths written out, in the order traffic crosses them */
   function renderTierPaths(k) {
     const el = $(`#${k}-paths`);
@@ -664,7 +673,7 @@
     const single = state.security.arch === "single";
     if (k === "ew") { el.innerHTML = outs.length > 1 ? `<b>Chain</b> spokes, on-premises → ${outs.join(" → ")} → destination` : ""; return; }
     el.innerHTML = `<b>${single ? "Chain" : "Out"}</b> workloads → ${outs.join(" → ") || "no hop"} → ${single ? "Internet, spokes" : "Internet"}<br>` +
-      `<b>In</b> ${ins.length ? `Internet → ${ins.join(" → ")} → workloads` : "not through these NVAs"}`;
+      `<b>In</b> ${ins.length ? `Internet → ${ins.join(" → ")} → workloads` : E.planGroups(state.security, "ns").some(g => g.outboundOnly) ? "Internet → Azure Firewall → workloads" : "not through these NVAs"}`;
   }
 
   function renderTierGroups(k) {
@@ -675,12 +684,12 @@
     wrap.innerHTML = "";
     /* names and positions on both paths come from the engine, so a hint never drifts from the plan */
     const single = state.security.arch === "single";
-    wrap.dataset.arch = state.security.arch;
+    wrap.dataset.arch = tierShape();
     const internet = k === "ns";                       // the tier that faces the Internet
     tier.groups = E.orderGroups(tier.groups);          // display order: outbound hops, inbound-only groups, proxies
     const named = tierNames(k);
     renderTierPaths(k);
-    const nOut = tier.groups.filter(onOut).length, nIn = tier.groups.filter(onIn).length;
+    const nOut = tier.groups.filter(onOut).length, nIn = named.filter(n => n.inIdx !== null).length;
     const opts = (n, cur) => `<option value="0"${cur ? "" : " selected"}>–</option>` +
       Array.from({ length: n }, (_, i) => `<option value="${i + 1}"${cur === i + 1 ? " selected" : ""}>${i + 1}</option>`).join("");
     tier.groups.forEach((g, gi) => {
@@ -707,6 +716,10 @@
         ? ["clients address it directly", "On neither path: no route points here. Clients address it themselves, for example an explicit proxy."]
         : [[outSide[0], inSide[0]].filter(Boolean).join(" · "), [outSide[1], inSide[1]].filter(Boolean).join(" ")];
       const outPos = n.chainIdx || 0, inPos = n.inIdx || 0;
+      /* the firewall closes this tier and faces the Internet: the group serves outbound only */
+      const outOnly = internet && onIn(g) && n.inIdx === null;
+      const inTip = outOnly ? "The Azure Firewall is the last hop of this tier and faces the Internet, so inbound lands on it. This group serves outbound only."
+        : "Position on the inbound path, counted from the Internet. – takes the group off it.";
       const outLabel = internet ? (single ? "Chain" : "Out") : "Hop";
       row.innerHTML =
         `<div class="tier-head">
@@ -719,7 +732,7 @@
          </div>
          <div class="tier-head adv">
            <label class="pos-field" title="${internet ? "Position on the outbound path, counted from the workloads. – takes the group off it." : "Position in the chain. – takes the group out of it."}"><span>${outLabel}</span><select class="g-out" aria-label="Group ${gi + 1}, position on the ${internet ? "outbound path" : "chain"}">${opts(nOut + (outPos ? 0 : 1), outPos)}</select></label>
-           ${internet ? `<label class="pos-field" title="Position on the inbound path, counted from the Internet. – takes the group off it."><span>In</span><select class="g-in" aria-label="Group ${gi + 1}, position on the inbound path">${opts(nIn + (inPos ? 0 : 1), inPos)}</select></label>` : ""}
+           ${internet ? `<label class="pos-field" title="${inTip}"><span>In</span><select class="g-in" aria-label="Group ${gi + 1}, position on the inbound path"${outOnly ? " disabled" : ""}>${opts(nIn + (inPos ? 0 : 1), inPos)}</select></label>` : ""}
            <span class="hint g-side" title="${esc(sideTip)}">${esc(side)}</span>
          </div>
          <div class="tier-controls">` +
@@ -770,7 +783,7 @@
     ["ns", "ew"].forEach(k => {
       const t = state.security[k];
       const gw = $(`#${k}-groups`);
-      if (t && Array.isArray(t.groups) && gw && (gw.childElementCount !== t.groups.length || gw.dataset.arch !== arch)) renderTierGroups(k);
+      if (t && Array.isArray(t.groups) && gw && (gw.childElementCount !== t.groups.length || gw.dataset.arch !== tierShape())) renderTierGroups(k);
     });
     $("#nva-config").hidden = !(arch === "dual" || arch === "single");
     $("#tier-ns").hidden = !(arch === "dual" || arch === "single");
@@ -847,11 +860,14 @@
     if (chained) {
       const tierKey = arch === "single" ? "ns" : (state.security.azfwTier === "ew" ? "ew" : "ns");
       const gs = ((state.security[tierKey] && state.security[tierKey].groups) || []).filter(g => ["chain", "both"].includes(groupRole(g)));
-      const cur = clampInt(state.security.azfwPos, 1, gs.length + 1, 1);
+      /* a chain that carries lateral traffic (East-West, single tier) cannot start with the
+         firewall: its own route table would send replies back into the chain (IP Plan 20) */
+      const first = (arch === "single" || tierKey === "ew") && gs.length ? 2 : 1;
+      const cur = clampInt(state.security.azfwPos, first, gs.length + 1, first);
       state.security.azfwPos = cur;
       const nameOf = (g, i) => (g && g.name && g.name.trim()) || `group ${i + 1}`;
-      $("#azfw-pos").innerHTML = Array.from({ length: gs.length + 1 }, (_, i) => {
-        const pp = i + 1;
+      $("#azfw-pos").innerHTML = Array.from({ length: gs.length + 2 - first }, (_, i) => {
+        const pp = i + first;
         const lbl = pp === 1 ? `1, first hop (before ${nameOf(gs[0], 0)})`
           : pp === gs.length + 1 ? `${pp}, last hop (after ${nameOf(gs[gs.length - 1], gs.length - 1)})`
           : `${pp}, after ${nameOf(gs[pp - 2], pp - 2)}`;
@@ -1046,7 +1062,7 @@
       html += tbl(["Load balancer", "Frontend", "Subnet", "Backend Pool", "Purpose"],
         pubLbs.map(l => `<tr><td>${esc(l.name)} <span class="muted">public</span></td><td>${esc(l.frontend)}</td><td>${esc(l.subnet)}</td><td>${esc(l.pool)}</td><td class="muted">${esc(l.purpose)}</td></tr>`).join("") +
         plan.ilbs.map(l => `<tr><td>${esc(l.name)}</td><td class="mono">${l.vip}</td><td>${esc(l.subnet)}</td><td>${esc(l.pool)}</td><td class="muted">${esc(l.purpose)}</td></tr>`).join(""));
-      html += `<p class="hint" style="margin-top:6px">${pubLbs.length ? "Public: one load-balancing rule per published port, NVAs source-NAT to their internal NIC. " : ""}Internal: Standard SKU with <b>HA Ports</b> + Floating IP; configure each VIP as a loopback on every NVA. <a class="ref" href="${MS}azure/architecture/networking/guide/network-virtual-appliance-high-availability" target="_blank" rel="noopener noreferrer" title="HA NVAs behind Standard Load Balancer, Microsoft Learn">ⓘ</a> 5-tuple session persistence for stateful inspection. Choosing a pattern (HA Ports vs Gateway Load Balancer vs SNAT vs Azure Firewall)? See the <a class="ref" href="${V.repoUrl}/blob/main/docs/highly-available-nvas.md" target="_blank" rel="noopener noreferrer" title="Highly Available NVAs, pattern-selection deep-dive">HA NVA guide</a>.</p>`;
+      html += `<p class="hint" style="margin-top:6px">${pubLbs.length ? "Public: one load-balancing rule per published port, NVAs source-NAT to their internal NIC. " : ""}Internal: Standard SKU with <b>HA ports</b>. Floating IP stays off: traffic is routed through the load balancer, not addressed to it, so an NVA needs no loopback address. Turn it on only where the vendor's design asks for it. <a class="ref" href="${MS}azure/architecture/networking/guide/network-virtual-appliance-high-availability" target="_blank" rel="noopener noreferrer" title="HA NVAs behind Standard Load Balancer, Microsoft Learn">ⓘ</a> 5-tuple session persistence for stateful inspection. Choosing a pattern (HA Ports vs Gateway Load Balancer vs SNAT vs Azure Firewall)? See the <a class="ref" href="${V.repoUrl}/blob/main/docs/highly-available-nvas.md" target="_blank" rel="noopener noreferrer" title="Highly Available NVAs, pattern-selection deep-dive">HA NVA guide</a>.</p>`;
     }
 
     if (plan.nva && plan.nva.tiers.length) {
@@ -1062,16 +1078,16 @@
           const head = g.vmss
             ? `VMSS Flex · autoscale ${g.scale.min}–${g.scale.max} ${behind}`
             : `${g.count}× ${g.ha ? `active-active ${behind}` : g.plbName ? `single instance ${behind}` : "single instance · next hop = NIC IP"}`;
-          rows2 += `<tr class="row-section"><td colspan="5">${esc(g.display)}, ${esc(t.label)} tier · ${pos}${head}</td></tr>`;
+          rows2 += `<tr class="row-section"><td colspan="4">${esc(g.display)}, ${esc(t.label)} tier · ${pos}${head}</td></tr>`;
           if (g.vmss) {
-            rows2 += `<tr><td class="mono">${esc(g.vmssName)}</td><td class="mono">${g.extSubnet ? `dynamic <span class="muted">${g.extSubnet}${g.extIdle ? " · idle" : ""}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">dynamic <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">dynamic${t.mgmtSubnet ? ` <span class="muted">${t.mgmtSubnet}</span>` : ""}</td><td class="mono">${g.hop.ip ? `${g.hop.ip} <span class="muted">via VMSS profile</span>` : "-"}</td></tr>`;
+            rows2 += `<tr><td class="mono">${esc(g.vmssName)}</td><td class="mono">${g.extSubnet ? `dynamic <span class="muted">${g.extSubnet}${g.extIdle ? " · idle" : ""}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">dynamic <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">dynamic${t.mgmtSubnet ? ` <span class="muted">${t.mgmtSubnet}</span>` : ""}</td></tr>`;
           } else {
             rows2 += g.instances.map(x =>
-              `<tr><td class="mono">${esc(x.name)}</td><td class="mono">${x.ext ? `${x.ext} <span class="muted">${g.extSubnet || t.extSubnet}${g.extIdle ? " · idle" : ""}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">${x.int} <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">${x.mgmt ? `${x.mgmt} <span class="muted">${t.mgmtSubnet || ""}</span>` : "-"}</td><td class="mono">${x.loopbacks.join(", ") || "-"}</td></tr>`).join("");
+              `<tr><td class="mono">${esc(x.name)}</td><td class="mono">${x.ext ? `${x.ext} <span class="muted">${g.extSubnet || t.extSubnet}${g.extIdle ? " · idle" : ""}</span>` : `<span class="muted">none (single-arm)</span>`}</td><td class="mono">${x.int} <span class="muted">${g.intSubnet || t.intSubnet}</span></td><td class="mono">${x.mgmt ? `${x.mgmt} <span class="muted">${t.mgmtSubnet || ""}</span>` : "-"}</td></tr>`).join("");
           }
         });
       });
-      html += tbl(["NVA", "External NIC", "Internal NIC", "Mgmt NIC", "Loopback VIP (Section 6.4)"], rows2);
+      html += tbl(["NVA", "External NIC", "Internal NIC", "Mgmt NIC"], rows2);
       html += `<p class="hint" style="margin-top:6px">VM tiers get static NIC IPs from the first usable host (.4, .5, .6…). VMSS tiers receive dynamic NICs from the same subnets, the ILB VIP is the only stable address, so routing never changes on scale events.</p>`;
     }
     $("#hub-plan").innerHTML = html;

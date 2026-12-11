@@ -61,7 +61,7 @@
       lines.push(mdTable(["Load balancer", "Frontend", "Subnet", "Backend pool", "Purpose"], plan.publicLbs.map(l => [l.name, l.frontend, l.subnet, l.pool, l.purpose])));
     }
     if (plan.ilbs.length) {
-      lines.push(`### Internal Load Balancers (Standard SKU, HA Ports, Floating IP)\n`);
+      lines.push(`### Internal Load Balancers (Standard SKU, HA ports; Floating IP off unless the vendor requires it)\n`);
       lines.push(mdTable(["ILB", "VIP", "Subnet", "Backend pool", "Purpose"], plan.ilbs.map(l => [l.name, l.vip, l.subnet, l.pool, l.purpose])));
     }
     if (plan.nva && plan.nva.tiers.length) {
@@ -86,8 +86,8 @@
             lines.push(`**${g.display}, ${t.label}${pos}**: VMSS Flex (${g.vmssName}), autoscale ${g.scale.min}–${g.scale.max} ${behind}. Instance NICs are dynamic in ${extS} / ${intS}.\n`);
           } else {
             lines.push(`**${g.display}, ${t.label}${pos}**: ${g.count}× ${g.ha ? `active-active ${behind}` : g.plbName ? `single instance behind ${g.plbName} (public)` : "single instance (next hop = NIC IP)"}\n`);
-            lines.push(mdTable(["NVA", "External NIC", "Internal NIC", "Mgmt NIC", "Loopback VIP"],
-              g.instances.map(x => [x.name, x.ext ? `${x.ext} (${g.extName || extS}${g.extIdle ? ", idle" : ""})` : "none (single-arm)", `${x.int} (${g.intName || intS})`, x.mgmt || "-", x.loopbacks.join(", ") || "-"])));
+            lines.push(mdTable(["NVA", "External NIC", "Internal NIC", "Mgmt NIC"],
+              g.instances.map(x => [x.name, x.ext ? `${x.ext} (${g.extName || extS}${g.extIdle ? ", idle" : ""})` : "none (single-arm)", `${x.int} (${g.intName || intS})`, x.mgmt || "-"])));
           }
         });
       });

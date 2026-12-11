@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#0a0a0a">
 <title>AzIP-Ranger · Azure Landing Zone Network Designer</title>
 <link rel="icon" href="data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'&gt;&lt;rect width='100' height='100' rx='20' fill='%230078d4'/&gt;&lt;circle cx='50' cy='32' r='12' fill='white'/&gt;&lt;circle cx='26' cy='70' r='10' fill='white' opacity='.85'/&gt;&lt;circle cx='74' cy='70' r='10' fill='white' opacity='.85'/&gt;&lt;path d='M50 44v10M50 54L26 60M50 54l24 6' stroke='white' stroke-width='4' fill='none'/&gt;&lt;/svg&gt;">
-<link rel="stylesheet" href="css/styles.css?v=4.3.1">
+<link rel="stylesheet" href="css/styles.css?v=4.4.1">
 </head>
 <body>
 <a class="skip-link" href="#results">Skip to results</a>
@@ -195,7 +195,7 @@
                   <span class="label" id="azfw-pos-label">Position in chain</span>
                   <select id="azfw-pos" aria-labelledby="azfw-pos-label" style="flex:1; max-width:260px"></select>
                 </div>
-                <p class="hint" id="azfw-chain-hint" hidden><b>Dual N-S:</b> workloads → Azure Firewall → NS NVAs → Internet. <b>Dual E-W:</b> spokes/on-prem → Azure Firewall → EW NVAs → destination. <b>Single tier:</b> everything → Azure Firewall → the NVA tier.</p>
+                <p class="hint" id="azfw-chain-hint" hidden><b>Dual N-S:</b> any position, for example workloads → Azure Firewall → NS NVAs → Internet. <b>Dual E-W and single tier:</b> the firewall stands after the first NVA group, for example spokes → EW NVAs → Azure Firewall → destination. It cannot open a chain that carries lateral traffic, and there it must always source-NAT.</p>
               </div>
 
               <label class="check adv" id="row-azfw-reserve"><input type="checkbox" id="sec-azfw-reserve" checked><span>Reserve <code>AzureFirewallSubnet</code> + management subnet <small>keeps the Azure-native exit ramp open</small></span></label>
@@ -397,11 +397,11 @@
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <!-- bump ?v= on every release so browsers never serve a stale build -->
-<script src="js/version.js?v=4.3.1"></script>
-<script src="js/config.js?v=4.3.1"></script>
-<script src="js/cidr.js?v=4.3.1"></script>
-<script src="js/engine.js?v=4.3.1"></script>
-<script src="js/export.js?v=4.3.1"></script>
-<script src="js/app.js?v=4.3.1"></script>
+<script src="js/version.js?v=4.4.1"></script>
+<script src="js/config.js?v=4.4.1"></script>
+<script src="js/cidr.js?v=4.4.1"></script>
+<script src="js/engine.js?v=4.4.1"></script>
+<script src="js/export.js?v=4.4.1"></script>
+<script src="js/app.js?v=4.4.1"></script>
 </body>
 </html>

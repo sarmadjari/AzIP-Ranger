@@ -1,7 +1,7 @@
 # Azure Landing Zone IP Plan – Implementation & Troubleshooting Runbook
 
 ## Document Control
-- **Version:** 6.4
+- **Version:** 6.5
 - **Created:** 2025-07-04
 - **Last updated:** 2026-12-10
 
@@ -53,16 +53,18 @@ The IP Plan is **one specification published as three files**. Section numbers a
 ### Phase 2: Security Infrastructure
 - [ ] Deploy North-South NVAs (active-active) with 2 NICs each
 - [ ] Deploy East-West NVAs (active-active) with 2 NICs each
-- [ ] Configure NVA loopback interfaces with ILB VIPs (Section 6.4)
 - [ ] Configure East-West NVA SNAT for spoke traffic (Section 6.5)
 - [ ] **Verify** the DNS resolver subnets have **no** route table: name resolution is direct and needs no firewall rule (Section 3.2.2)
-- [ ] Create all ILBs with HA Ports and Floating IP enabled
+- [ ] Create all ILBs with HA ports; set Floating IP as the vendor's template does (Sections 6.4, 6.8)
+- [ ] Enable IP forwarding on every NVA data NIC; set accelerated networking as the vendor documents (Section 6.8)
+- [ ] Check the vendor points of Section 6.8: probe port and reply path, interface order, state-sync link, egress SNAT capacity, zones
+- [ ] Azure Firewall chained into the East-West or the single tier: set Private IP ranges (SNAT) to `255.255.255.255/32` on the Firewall Policy (Section 20)
 - [ ] Configure health probes (TCP 443 or custom port)
 - [ ] Create Application Security Groups (ASGs)
 
 ### Phase 3: Routing
 - [ ] Create all route tables per Section 7
-- [ ] **Verify** NVA egress routes use `Virtual Network` not ILB (RT-EW-External, RT-EW-Internal)
+- [ ] **Verify** RT-EW-Internal carries **no** route and that no route table names a spoke or platform VNet with next hop `Virtual Network` (Section 7.5)
 - [ ] **Verify** RT-Spoke-Workloads carries **no** route for a hub prefix (Section 7.1)
 - [ ] **Verify** `RT-GatewaySubnet` carries `To-NVA-Mgmt`, and that none of its routes covers the whole hub prefix or the GatewaySubnet range (Section 7.0)
 - [ ] **Verify** from a spoke NIC (Effective routes / Network Watcher Next hop) that an inspector instance address and the DNS endpoint `10.0.1.68` resolve to the peering path, not to an inspector VIP (Section 7.1)
@@ -76,6 +78,8 @@ The IP Plan is **one specification published as three files**. Section numbers a
 ### Phase 4: Network Security
 - [ ] Create all NSGs per Section 9
 - [ ] Verify AllowAzureLoadBalancer rules on all NVA subnets
+- [ ] **Verify** the inspector NSGs: every transit rule has destination `Any`, and the lateral inspector admits the on-premises prefixes (Sections 9.3, 9.5)
+- [ ] Azure Firewall with private endpoints: reach them through application rules, or force SNAT toward the private-endpoint subnets (Section 6.5)
 - [ ] Associate NSGs to subnets (DNS Resolver subnets, see Section 12.5 for current guidance)
 - [ ] Enable **VNet flow logs** (not NSG flow logs), **NSG flow logs are retired**: no *new* NSG flow logs can be created after 30 Jun 2025, and the feature retires 30 Sep 2027 ([retirement notice](https://azure.microsoft.com/updates/v2/Azure-NSG-flow-logs-Retirement)). Enable [VNet flow logs](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-overview) at the **Hub and every spoke VNet** (one resource per VNet, no per-NSG/per-NIC duplication across the many subnets and NSGs in this design), and turn on **Traffic Analytics**. VNet flow logs additionally record **AVNM security-admin-rule** allow/deny (this design uses them, Section 12.7), plus gateway traffic and VNet-encryption status. Note `Subnet-DNS-Inbound/Outbound` (DNS Private Resolver) are **not** supported by flow logs, capture resolver-egress diagnostics on the NVA instead (Section 3.2.2). If migrating an existing estate, **disable NSG flow logs before enabling VNet flow logs** on the same workloads to avoid duplicate capture and cost.
 - [ ] Configure ASG membership for VMs
@@ -157,9 +161,9 @@ The IP Plan is **one specification published as three files**. Section numbers a
 **Symptom**: Traffic loops indefinitely between NVA interfaces, TTL expires, no connectivity
 
 **Checklist**:
-1. Verify RT-EW-External has `To-Spokes` → `Virtual Network` (NOT to ILB)
-2. Verify RT-EW-Internal has `To-Spokes` → `Virtual Network` (NOT to ILB)
-3. NVA egress must use VNet peering (system routes), not route back to its own ILB
+1. Verify no route table on an NVA subnet sends a spoke or platform prefix back to that tier's own ILB
+2. Verify RT-EW-Internal carries no route: the NVA delivers over the peering system routes (Section 7.5)
+3. Verify the NVA's own routing table does not point spoke prefixes at the VIP
 4. Use `traceroute` from NVA to spoke to confirm path
 
 ### 18.4 Spoke Cannot Reach Internet
@@ -178,15 +182,17 @@ The IP Plan is **one specification published as three files**. Section numbers a
 3. Verify EW NVA allows platform-to-spoke traffic
 4. Check NSG-EW-Internal allows platform source IPs
 
-### 18.6 NVA Dropping Packets with Floating IP
+### 18.6 Traffic Is Routed to the Inspector but Never Arrives
 
-**Symptom**: Traffic reaches NVA but is dropped
+**Symptom**: effective routes point at the inspector, yet the NVA logs nothing, or only sessions started on-premises fail
 
 **Checklist**:
-1. Verify loopback interface configured with ILB VIP addresses
-2. Verify NVA OS is listening on the VIP (not just NIC IP)
-3. Check NVA routing table includes VIP as local address
-4. Verify NVA firewall policy allows traffic to VIP destinations
+1. Check the NSG of the NVA subnet in VNet flow logs: a routed packet keeps its real destination, so a rule whose destination is the NVA subnet never matches it (Sections 6.4, 9.3, 9.5)
+2. Verify every transit rule has destination `Any` and a source that covers the sender
+3. Verify `AllowFromOnPrem` on the lateral inspector: sessions started on-premises arrive with their on-premises address
+4. Verify IP forwarding is enabled on the NVA NICs
+5. Verify Floating IP matches the vendor's template. With it on, the appliance must own the frontend address (Section 6.4)
+6. Verify the appliance answers the health probe from `168.63.129.16` through the NIC the probe arrived on (Section 6.8)
 
 ### 18.7 Azure Bastion Deployment Fails
 
@@ -230,3 +236,23 @@ The IP Plan is **one specification published as three files**. Section numbers a
 1. Verify `privateEndpointNetworkPolicies` is set to **Enabled** on the subnet
 2. If set to **Disabled**, NSG rules will not be enforced on Private Endpoint traffic
 3. Update subnet properties and re-test
+
+### 18.11 Private Endpoint Unreachable Through Azure Firewall
+
+**Symptom**: a client in another VNet or on-premises cannot reach a private endpoint, although the firewall rule allows it
+
+**Checklist**:
+1. Check which rule type allowed the flow: a network rule keeps the client's address, an application rule source-NATs
+2. With network rules, force SNAT toward the private-endpoint subnets in the Firewall Policy (Section 6.5)
+3. Verify the private-endpoint NSG admits `AzureFirewallSubnet` (rule 100, Section 11.3)
+4. Verify `privateEndpointNetworkPolicies` is **Enabled**, so the route to the firewall applies
+
+### 18.12 Flows Through a Chained Azure Firewall Open Halfway and Reset
+
+**Symptom**: with Azure Firewall chained into the East-West or the single tier, connections between spokes or to on-premises start and then reset; the firewall log shows the request and no reply
+
+**Checklist**:
+1. Verify Private IP ranges (SNAT) on the Firewall Policy is `255.255.255.255/32`: without it the reply returns to the hop before the firewall and goes around it (Section 20)
+2. Verify the firewall is not the first hop of that chain: its own route table would send replies for a workload on to the next hop (Section 20)
+3. Verify no route covers `AzureFirewallSubnet` itself: replies are addressed to a firewall instance, not to the firewall's private IP
+4. Check effective routes on both sides: traffic in both directions must pass through the same firewall

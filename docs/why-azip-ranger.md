@@ -91,7 +91,7 @@ three subnets?"* The concept is now documented end-to-end in
   plane is broken, and a data-plane change can't lock you out.
 
 The app surfaces all three structurally too: the **NVA inventory** lists each
-instance's External NIC, Internal NIC, **Mgmt NIC**, and Loopback VIP.
+instance's External NIC, Internal NIC and **Mgmt NIC**.
 
 For the high-availability and traffic-symmetry patterns behind these arms, HA
 Ports, Gateway Load Balancer, SNAT, and when a native Azure Firewall is the
